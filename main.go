@@ -27,7 +27,7 @@ type IDIn struct {
 
 type ReplyIn struct {
 	ID       int64  `json:"id" jsonschema:"message id from find_messages"`
-	HTML     string `json:"html" jsonschema:"reply text as an HTML fragment: <p>, <br>, <b>, <i>, <ul>/<ol> with <li>, <a>"`
+	HTML     string `json:"html" jsonschema:"reply text as an HTML fragment. Only <p> and <br> keep a plain-text reply plain; <b>, <i>, <ul>/<ol> with <li> or <a> switch it to rich text"`
 	ReplyAll bool   `json:"reply_all,omitempty" jsonschema:"reply to all recipients"`
 }
 
