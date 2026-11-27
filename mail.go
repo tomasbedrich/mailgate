@@ -103,7 +103,9 @@ on run argv
 end run
 ` + findMessageHandler
 
-const searchSQL = `SELECT m.ROWID, m.date_received, a.comment, a.address, s.subject, mb.url, m.read
+// Gmail keeps each message once in All Mail; INBOX, Sent and other folders are labels.
+const searchSQL = `SELECT m.ROWID, m.date_received, a.comment, a.address, s.subject, mb.url, m.read,
+(SELECT group_concat(lb.url, char(10)) FROM labels l JOIN mailboxes lb ON lb.ROWID = l.mailbox_id WHERE l.message_id = m.ROWID)
 FROM messages m JOIN subjects s ON s.ROWID = m.subject JOIN addresses a ON a.ROWID = m.sender
 JOIN mailboxes mb ON mb.ROWID = m.mailbox WHERE m.deleted = 0`
 
@@ -153,17 +155,17 @@ func splitURL(raw string) (host, path string) {
 }
 
 type Mail struct {
-	Root      string // ~/Library/Mail
-	OSA       func(ctx context.Context, script string, args ...string) (string, error)
-	Spotlight func(ctx context.Context, words []string) ([]int64, error)
-	Log       *slog.Logger
+	Root  string // ~/Library/Mail
+	Index string // body index database, see Index
+	OSA   func(ctx context.Context, script string, args ...string) (string, error)
+	Log   *slog.Logger
 
 	mu       sync.Mutex
 	accounts map[string]string // account UUID -> name
 }
 
-func NewMail(root string, log *slog.Logger) *Mail {
-	return &Mail{Root: root, OSA: osa, Spotlight: mdfind(root), Log: log}
+func NewMail(root, index string, log *slog.Logger) *Mail {
+	return &Mail{Root: root, Index: index, OSA: osa, Log: log}
 }
 
 func osa(ctx context.Context, script string, args ...string) (string, error) {
@@ -179,40 +181,6 @@ func osa(ctx context.Context, script string, args ...string) (string, error) {
 		return "", err
 	}
 	return strings.TrimRight(string(out), "\n"), nil
-}
-
-// mdfind returns the ids of messages whose body contains every word (case and diacritics insensitive).
-// Mail names its .emlx files after the message id.
-func mdfind(root string) func(context.Context, []string) ([]int64, error) {
-	return func(ctx context.Context, words []string) ([]int64, error) {
-		var preds []string
-		for _, w := range words {
-			w = strings.Map(func(r rune) rune {
-				if strings.ContainsRune(`"\*'`, r) {
-					return -1
-				}
-				return r
-			}, w)
-			if w != "" {
-				preds = append(preds, `kMDItemTextContent == "`+w+`*"cdw`)
-			}
-		}
-		if len(preds) == 0 {
-			return nil, nil
-		}
-		out, err := exec.CommandContext(ctx, "/usr/bin/mdfind", "-onlyin", root, strings.Join(preds, " && ")).Output()
-		if err != nil {
-			return nil, err
-		}
-		var ids []int64
-		for _, line := range strings.Split(string(out), "\n") {
-			stem, _, _ := strings.Cut(filepath.Base(line), ".")
-			if id, err := strconv.ParseInt(stem, 10, 64); err == nil {
-				ids = append(ids, id)
-			}
-		}
-		return ids, nil
-	}
 }
 
 // ponytail: cached for the life of the process; restart the agent after adding or renaming an account.
@@ -235,14 +203,26 @@ func (m *Mail) accountNames(ctx context.Context) (map[string]string, error) {
 	return m.accounts, nil
 }
 
-func (m *Mail) db() (*sql.DB, error) {
+// db opens Mail's database read-only; with withIndex the body index is attached as idx if it exists.
+func (m *Mail) db(ctx context.Context, withIndex bool) (*sql.DB, bool, error) {
 	paths, _ := filepath.Glob(m.Root + "/V*/MailData/Envelope Index")
 	if len(paths) == 0 {
-		return nil, errors.New("Mail database not readable - grant Full Disk Access to /usr/local/bin/mailgate and restart it")
+		return nil, false, errors.New("Mail database not readable - grant Full Disk Access to /usr/local/bin/mailgate and restart it")
 	}
 	sort.Slice(paths, func(i, j int) bool { return modTime(paths[i]).After(modTime(paths[j])) })
-	u := url.URL{Scheme: "file", Path: paths[0], RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
-	return sql.Open("sqlite", u.String())
+	db, err := sql.Open("sqlite", sqliteURI(paths[0], "mode=ro&_pragma=busy_timeout(5000)"))
+	if err != nil {
+		return nil, false, err
+	}
+	db.SetMaxOpenConns(1) // ATTACH is per connection
+	if !withIndex || modTime(m.Index).IsZero() {
+		return db, false, nil
+	}
+	if _, err := db.ExecContext(ctx, "ATTACH DATABASE ? AS idx", sqliteURI(m.Index, "mode=ro")); err != nil {
+		db.Close()
+		return nil, false, err
+	}
+	return db, true, nil
 }
 
 func modTime(p string) time.Time {
@@ -258,7 +238,7 @@ func (m *Mail) ListMailboxes(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	db, err := m.db()
+	db, _, err := m.db(ctx, false)
 	if err != nil {
 		return "", err
 	}
@@ -281,9 +261,9 @@ func (m *Mail) ListMailboxes(ctx context.Context) (string, error) {
 }
 
 type FindIn struct {
-	Query      string `json:"query,omitempty" jsonschema:"words to search for; every word must occur in the subject, sender or recipients; case and diacritics are ignored; empty = all messages"`
+	Query      string `json:"query,omitempty" jsonschema:"words to search for, all must match (subject, sender, recipients or body); case and diacritics are ignored; empty = all messages"`
 	Account    string `json:"account,omitempty" jsonschema:"account name from list_mailboxes; empty = all accounts"`
-	Mailbox    string `json:"mailbox,omitempty" jsonschema:"text the mailbox path must contain, e.g. INBOX or Sent; empty = all mailboxes"`
+	Mailbox    string `json:"mailbox,omitempty" jsonschema:"text the mailbox path or Gmail label must contain, e.g. INBOX or Odeslan; empty = all mailboxes"`
 	UnreadOnly bool   `json:"unread_only,omitempty" jsonschema:"only unread messages"`
 	Limit      int    `json:"limit,omitempty" jsonschema:"maximum number of messages (default 20, max 200)"`
 }
@@ -308,12 +288,18 @@ func (m *Mail) Find(ctx context.Context, in FindIn) (string, error) {
 		q = append(q, "AND box_host(mb.url) IN ("+strings.Join(ids, ",")+")")
 	}
 	if in.Mailbox != "" {
-		q = append(q, `AND fold(box_path(mb.url)) LIKE ? ESCAPE '\'`)
-		args = append(args, likePattern(fold(in.Mailbox)))
+		q = append(q, `AND (fold(box_path(mb.url)) LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM labels l
+JOIN mailboxes lb ON lb.ROWID = l.mailbox_id WHERE l.message_id = m.ROWID AND fold(box_path(lb.url)) LIKE ? ESCAPE '\'))`)
+		args = append(args, likePattern(fold(in.Mailbox)), likePattern(fold(in.Mailbox)))
 	}
 	if in.UnreadOnly {
 		q = append(q, "AND m.read = 0")
 	}
+	db, hasIndex, err := m.db(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
 	if words := strings.Fields(fold(in.Query)); len(words) > 0 {
 		var all []string
 		for _, w := range words {
@@ -323,16 +309,9 @@ func (m *Mail) Find(ctx context.Context, in FindIn) (string, error) {
 			}
 		}
 		match := "(" + strings.Join(all, " AND ") + ")"
-		ids, err := m.Spotlight(ctx, words)
-		if err != nil {
-			m.Log.Warn("spotlight search failed, searching headers only", "err", err)
-		}
-		if len(ids) > 0 {
-			s := make([]string, len(ids))
-			for i, id := range ids {
-				s[i] = strconv.FormatInt(id, 10)
-			}
-			match += " OR m.ROWID IN (" + strings.Join(s, ",") + ")"
+		if fq := ftsQuery(words); hasIndex && fq != "" {
+			match += " OR m.ROWID IN (SELECT rowid FROM idx.bodies WHERE bodies MATCH ?)"
+			args = append(args, fq)
 		}
 		q = append(q, "AND ("+match+")")
 	}
@@ -343,11 +322,6 @@ func (m *Mail) Find(ctx context.Context, in FindIn) (string, error) {
 	q = append(q, "ORDER BY m.date_received DESC LIMIT ?")
 	args = append(args, min(limit, 200))
 
-	db, err := m.db()
-	if err != nil {
-		return "", err
-	}
-	defer db.Close()
 	rows, err := db.QueryContext(ctx, strings.Join(q, "\n"), args...)
 	if err != nil {
 		return "", err
@@ -357,9 +331,9 @@ func (m *Mail) Find(ctx context.Context, in FindIn) (string, error) {
 	var out []string
 	for rows.Next() {
 		var id, date, read int64
-		var name, addr, subject sql.NullString
+		var name, addr, subject, labels sql.NullString
 		var box string
-		if err := rows.Scan(&id, &date, &name, &addr, &subject, &box, &read); err != nil {
+		if err := rows.Scan(&id, &date, &name, &addr, &subject, &box, &read, &labels); err != nil {
 			return "", err
 		}
 		from := addr.String
@@ -367,6 +341,14 @@ func (m *Mail) Find(ctx context.Context, in FindIn) (string, error) {
 			from = name.String + " <" + addr.String + ">"
 		}
 		h, p := splitURL(box)
+		if labels.String != "" {
+			var ls []string
+			for _, u := range strings.Split(labels.String, "\n") {
+				_, lp := splitURL(u)
+				ls = append(ls, lp)
+			}
+			p = strings.Join(ls, ", ")
+		}
 		state := "unread"
 		if read != 0 {
 			state = "read"
@@ -391,7 +373,7 @@ func (m *Mail) locate(ctx context.Context, id int64) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	db, err := m.db()
+	db, _, err := m.db(ctx, false)
 	if err != nil {
 		return "", "", err
 	}

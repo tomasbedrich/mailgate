@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -46,25 +47,34 @@ CREATE TABLE subjects(ROWID INTEGER PRIMARY KEY, subject);
 CREATE TABLE addresses(ROWID INTEGER PRIMARY KEY, address, comment);
 CREATE TABLE mailboxes(ROWID INTEGER PRIMARY KEY, url);
 CREATE TABLE recipients(ROWID INTEGER PRIMARY KEY, message, address, type);
+CREATE TABLE labels(message_id, mailbox_id);
 INSERT INTO subjects VALUES (1, 'Schůze rodičů'), (2, 'Faktura 100% hotovo'), (3, 'Smazaná');
 INSERT INTO addresses VALUES (1, 'ucitel@pg.cz', 'Jan Učitel'), (2, 'shop@x.cz', NULL), (3, 'me@x.cz', 'Tomáš');
-INSERT INTO mailboxes VALUES (1, 'imap://AAA/INBOX'), (2, 'imap://BBB/%5BGmail%5D/All%20Mail');
+INSERT INTO mailboxes VALUES (1, 'imap://AAA/INBOX'), (2, 'imap://BBB/%5BGmail%5D/All%20Mail'), (3, 'imap://BBB/INBOX'), (4, 'imap://BBB/%5BGmail%5D/D%C5%AFle%C5%BEit%C3%A9');
 INSERT INTO messages VALUES (10, 1, 1, 1, 1764000000, 0, 0), (11, 2, 2, 2, 1764100000, 1, 0), (12, 3, 2, 2, 1764200000, 1, 1);
-INSERT INTO recipients VALUES (1, 11, 3, 0);`)
+INSERT INTO recipients VALUES (1, 11, 3, 0);
+INSERT INTO labels VALUES (11, 3), (11, 4);`)
 	if err != nil {
 		t.Fatal(err)
 	}
+	msgs := filepath.Join(root, "V10", "AAA", "INBOX.mbox", "Data", "Messages")
+	if err := os.MkdirAll(msgs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeEmlx(t, filepath.Join(msgs, "10.emlx"), testMessage)
+	writeEmlx(t, filepath.Join(msgs, "12.partial.emlx"), "Subject: x\r\n\r\nkrajsky soud smazano\r\n")
+	idx := &Index{Path: filepath.Join(root, "idx dir", "bodies.db"), Root: root, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	for range 2 { // the second run must skip indexed messages
+		if err := idx.Update(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return &Mail{
-		Root: root,
-		Log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Root:  root,
+		Index: idx.Path,
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 		OSA: func(context.Context, string, ...string) (string, error) {
 			return "AAA\tPG Plzeň\nBBB\tOsobní", nil
-		},
-		Spotlight: func(_ context.Context, words []string) ([]int64, error) {
-			if strings.Join(words, " ") == "telo" {
-				return []int64{10}, nil
-			}
-			return nil, nil
 		},
 	}
 }
@@ -94,10 +104,15 @@ func TestFind(t *testing.T) {
 		{FindIn{Query: "faktura tomas"}, "11"}, // recipient name
 		{FindIn{Query: "100%"}, "11"},
 		{FindIn{Query: "1_0"}, ""},
-		{FindIn{Query: "Tělo"}, "10"}, // Spotlight body match
+		{FindIn{Query: "Krajský soud"}, "10"}, // body, HTML part in ISO-8859-2
+		{FindIn{Query: "kraj"}, "10"},         // body word prefix
+		{FindIn{Query: "soud sídlo"}, "10"},   // body, base64 plain part
+		{FindIn{Query: "soud rodicu"}, ""},    // one word in body, the other in subject
 		{FindIn{Query: "smazana"}, ""},
 		{FindIn{Account: "pg plzen"}, "10"},
 		{FindIn{Mailbox: "all mail"}, "11"},
+		{FindIn{Mailbox: "inbox"}, "11,10"}, // Gmail label
+		{FindIn{Mailbox: "dulezite"}, "11"},
 		{FindIn{UnreadOnly: true}, "10"},
 		{FindIn{Limit: 1}, "11"},
 	} {
@@ -121,7 +136,36 @@ func TestLocateAndList(t *testing.T) {
 		t.Errorf("locate = %q, %q, %v", acct, box, err)
 	}
 	out, err := m.ListMailboxes(context.Background())
-	if err != nil || out != "PG Plzeň\tINBOX\nOsobní\t[Gmail]/All Mail" {
+	if err != nil || out != "PG Plzeň\tINBOX\nOsobní\t[Gmail]/All Mail\nOsobní\t[Gmail]/Důležité\nOsobní\tINBOX" {
 		t.Errorf("list = %q, %v", out, err)
+	}
+}
+
+// Plain part: "Sídlo soudu" in base64; HTML part: "Krajský soud" in quoted-printable ISO-8859-2.
+const testMessage = "Subject: =?utf-8?q?Sch=C5=AFze?=\r\n" +
+	"Content-Type: multipart/alternative; boundary=b\r\n\r\n" +
+	"--b\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+	"U8OtZGxvIHNvdWR1\r\n" +
+	"--b\r\nContent-Type: text/html; charset=iso-8859-2\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" +
+	"<style>p{color:red}</style><p>Krajsk=FD soud &amp; spol.</p>\r\n" +
+	"--b--\r\n"
+
+func writeEmlx(t *testing.T, path, msg string) {
+	t.Helper()
+	data := fmt.Sprintf("%d\n%s<?xml version=\"1.0\"?><plist/>", len(msg), msg)
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEmlxText(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "1.emlx")
+	writeEmlx(t, p, testMessage)
+	got, err := emlxText(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "Sídlo soudu") || !strings.Contains(got, "Krajský soud & spol.") || strings.Contains(got, "color") {
+		t.Errorf("emlxText = %q", got)
 	}
 }

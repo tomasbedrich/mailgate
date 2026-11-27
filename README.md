@@ -11,8 +11,12 @@ sandbox and serves MCP over HTTP on `127.0.0.1:8788`. The macOS privacy permissi
 
 - **Search** reads Mail's own database (`~/Library/Mail/V*/MailData/Envelope Index`, read-only):
   all accounts and mailboxes, newest first, case and diacritics insensitive ("plzen" finds
-  "Plzeň"). Every query word must occur in the subject, sender or recipients; messages whose body
-  matches in Spotlight are added.
+  "Plzeň"). A message matches when every query word occurs in its subject, sender or recipients,
+  or every word starts a word in its body. Gmail labels (INBOX, Sent, ...) count as mailboxes.
+- **Body index**: Mail's Spotlight data cannot be queried by file, so mailgate parses the `.emlx`
+  files into its own SQLite FTS5 index (`~/Library/Application Support/mailgate/bodies.db`),
+  at start and every 5 minutes. The first run over a large mailbox takes a while; progress is in
+  the log.
 - **Read** and **reply** use fixed AppleScripts; tool arguments are passed as script arguments,
   never spliced into script source.
 - **Reply** creates the reply in Mail (correct thread, receiving account, Mail's own quote), pastes
@@ -59,7 +63,7 @@ Ask the agent:
 
 1. "List my mailboxes." - every Mail account appears.
 2. "Find e-mails from <name without diacritics>." - finds senders written with diacritics.
-3. "Find e-mails mentioning <a word only in a message body>." - found via Spotlight.
+3. "Find e-mails mentioning <a word only in a message body>." - found via the body index.
 4. "Read the newest one." - headers and body.
 5. "Draft a reply with a bold word and two bullets." - a reply window opens in the thread with
    formatting and the quote below; the draft is in Drafts; nothing is sent.
@@ -72,7 +76,7 @@ Ask the agent:
 | `Not authorized to send Apple events` | Privacy & Security > Automation > mailgate: enable Mail and System Events |
 | Reply window opens but stays empty | Grant Accessibility to `/usr/local/bin/mailgate` |
 | New or renamed account missing | `launchctl kickstart -k gui/$(id -u)/cz.tbedrich.mailgate` (account names are cached) |
-| Body search finds nothing | Spotlight must index Mail (System Settings > Spotlight) |
+| Body search finds nothing | The first indexing is still running - check `index updated` in the log |
 
 ## Upgrade
 
