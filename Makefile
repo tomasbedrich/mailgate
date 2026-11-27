@@ -2,12 +2,30 @@ VERSION ?= $(shell git describe --always --dirty)
 LABEL := cz.tbedrich.mailgate
 PLIST := $(HOME)/Library/LaunchAgents/$(LABEL).plist
 BIN := /usr/local/bin/mailgate
+# Self-signed code signing certificate from `make cert`. macOS ties privacy permissions to it, so
+# they survive upgrades; an ad-hoc signature changes with every build and loses them.
+SIGN_ID ?= mailgate
 
-.PHONY: build test install uninstall
+.PHONY: build test install uninstall cert
 
 build:
 	go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/mailgate .
-	codesign -f -s - -i $(LABEL) -o runtime --entitlements entitlements.plist bin/mailgate
+	@if security find-certificate -c "$(SIGN_ID)" >/dev/null 2>&1; then \
+		codesign -f -s "$(SIGN_ID)" -i $(LABEL) -o runtime --entitlements entitlements.plist bin/mailgate; \
+	else \
+		echo "warning: no '$(SIGN_ID)' certificate (run make cert), signing ad hoc - permissions reset on every install"; \
+		codesign -f -s - -i $(LABEL) -o runtime --entitlements entitlements.plist bin/mailgate; \
+	fi
+
+cert:
+	@if security find-certificate -c "$(SIGN_ID)" >/dev/null 2>&1; then echo "certificate '$(SIGN_ID)' already exists"; exit 1; fi
+	mkdir -p bin
+	/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$(SIGN_ID)" \
+		-addext "extendedKeyUsage=critical,codeSigning" -addext "keyUsage=critical,digitalSignature" \
+		-addext "basicConstraints=critical,CA:false" -keyout bin/cert.key -out bin/cert.pem
+	/usr/bin/openssl pkcs12 -export -inkey bin/cert.key -in bin/cert.pem -out bin/cert.p12 -passout pass:import
+	security import bin/cert.p12 -k login.keychain -P import -T /usr/bin/codesign; status=$$?; \
+		rm -f bin/cert.key bin/cert.p12; exit $$status
 
 test:
 	go vet ./... && go test ./...

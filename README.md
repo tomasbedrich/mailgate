@@ -35,10 +35,13 @@ create drafts, but nothing is sent without you pressing Send.
 Prerequisites: macOS, Go 1.26.4 or newer.
 
 ```sh
+make cert      # once: self-signed code signing certificate "mailgate" in the login keychain
 make install
 ```
 
-Builds `bin/mailgate` (ad-hoc signed, hardened runtime), installs it to `/usr/local/bin/mailgate`
+`make cert` makes macOS privacy permissions survive upgrades; without it the binary is signed ad
+hoc and they must be granted again after every install. `make install` builds `bin/mailgate`
+(hardened runtime), installs it to `/usr/local/bin/mailgate`
 (asks for sudo) and starts the LaunchAgent `cz.tbedrich.mailgate`. Logs: `~/Library/Logs/mailgate.log`.
 
 Then in System Settings > Privacy & Security add `/usr/local/bin/mailgate` (Cmd+Shift+G in the file
@@ -81,8 +84,8 @@ Ask the agent:
 
 ## Upgrade
 
-`git pull && make install`. The new binary has a new ad-hoc signature, so macOS may ask again or
-need Full Disk Access and Accessibility toggled off and on.
+`git pull && make install`. With the `make cert` certificate the permissions stay; with an ad-hoc
+signature remove mailgate from Full Disk Access and Accessibility and add it again.
 
 ## Uninstall
 
