@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/url"
 	"os"
@@ -81,7 +82,7 @@ use scripting additions
 use framework "AppKit"
 
 on run argv
-  set {_x, acctName, boxPath, msgId, htmlText, replyAll, richTitles} to argv
+  set {_x, acctName, boxPath, msgId, htmlText, replyAll, richTitles, plainText} to argv
   set m to my findMessage(acctName, boxPath, msgId)
   tell application "Mail"
     activate
@@ -94,6 +95,18 @@ on run argv
       delay 0.5
     end repeat
     if name of front window is not subj then error "Reply window did not come to front, nothing was pasted."
+    -- The text already signs off with the account signature's first line: drop Mail's copy.
+    set sigState to ""
+    try
+      set sig to message signature of r
+      if sig is not missing value then
+        set sigFirst to first paragraph of (content of sig as text)
+        if sigFirst is not "" and plainText contains sigFirst then
+          set message signature of r to missing value
+          set sigState to "; Mail signature removed, the text already contains it"
+        end if
+      end if
+    end try
   end tell
   delay 0.5
   set richState to ""
@@ -138,7 +151,7 @@ on run argv
     delay 0.5
     keystroke "s" using command down
   end tell
-  return "Draft saved in the thread and left open in Mail: " & subj & richState
+  return "Draft saved in the thread and left open in Mail: " & subj & richState & sigState
 end run
 ` + findMessageHandler
 
@@ -443,18 +456,19 @@ func (m *Mail) Get(ctx context.Context, id int64) (string, error) {
 
 var reFormatting = regexp.MustCompile(`(?i)<(b|strong|i|em|u|s|ul|ol|li|a|h[1-6]|blockquote|table|font|span\s[^>]*style)\b`)
 
-func (m *Mail) Reply(ctx context.Context, id int64, html string, replyAll bool) (string, error) {
+func (m *Mail) Reply(ctx context.Context, id int64, body string, replyAll bool) (string, error) {
 	acct, box, err := m.locate(ctx, id)
 	if err != nil {
 		return "", err
 	}
-	rich := reFormatting.MatchString(html)
+	rich := reFormatting.MatchString(body)
 	titles := ""
 	if rich {
 		titles = strings.Join(richTextTitles(), "\n")
 	}
 	m.Log.Info("draft reply", "id", id, "reply_all", replyAll, "rich", rich)
-	return m.OSA(ctx, replyScript, acct, box, strconv.FormatInt(id, 10), html, strconv.FormatBool(replyAll), titles)
+	plain := html.UnescapeString(reTag.ReplaceAllString(body, " "))
+	return m.OSA(ctx, replyScript, acct, box, strconv.FormatInt(id, 10), body, strconv.FormatBool(replyAll), titles, plain)
 }
 
 // richTextTitles returns the "Make Rich Text" menu title in every language Mail is localized to.
