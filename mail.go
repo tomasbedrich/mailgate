@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,14 +73,15 @@ end run
 ` + findMessageHandler
 
 // Mail has no scripting API for rich text, so the HTML goes through the clipboard and is pasted at
-// the cursor, which Mail puts above its own quote of the original.
+// the cursor, which Mail puts above its own quote of the original. A plain-text reply is switched to
+// rich text first when the HTML has formatting: the "Make Rich Text" menu item exists only then.
 const replyScript = `
 use AppleScript version "2.4"
 use scripting additions
 use framework "AppKit"
 
 on run argv
-  set {_x, acctName, boxPath, msgId, htmlText, replyAll} to argv
+  set {_x, acctName, boxPath, msgId, htmlText, replyAll, richTitles} to argv
   set m to my findMessage(acctName, boxPath, msgId)
   tell application "Mail"
     activate
@@ -90,6 +94,28 @@ on run argv
     if name of front window is not subj then error "Reply window did not come to front, nothing was pasted."
   end tell
   delay 0.5
+  if richTitles is not "" then
+    set richTitles to paragraphs of richTitles
+    tell application "System Events" to tell process "Mail"
+      repeat with mbi in menu bar items of menu bar 1
+        try
+          set names to name of menu items of menu 1 of mbi
+        on error
+          set names to {}
+        end try
+        set found to false
+        repeat with i from 1 to count of names
+          if item i of names is in richTitles then
+            click menu item i of menu 1 of mbi
+            set found to true
+            exit repeat
+          end if
+        end repeat
+        if found then exit repeat
+      end repeat
+    end tell
+    delay 0.5
+  end if
   set pb to current application's NSPasteboard's generalPasteboard()
   pb's clearContents()
   pb's setString:htmlText forType:"public.html"
@@ -402,11 +428,35 @@ func (m *Mail) Get(ctx context.Context, id int64) (string, error) {
 	return out, err
 }
 
+var reFormatting = regexp.MustCompile(`(?i)<(b|strong|i|em|u|s|ul|ol|li|a|h[1-6]|blockquote|table|font|span\s[^>]*style)\b`)
+
 func (m *Mail) Reply(ctx context.Context, id int64, html string, replyAll bool) (string, error) {
 	acct, box, err := m.locate(ctx, id)
 	if err != nil {
 		return "", err
 	}
-	m.Log.Info("draft reply", "id", id, "reply_all", replyAll)
-	return m.OSA(ctx, replyScript, acct, box, strconv.FormatInt(id, 10), html, strconv.FormatBool(replyAll))
+	rich := reFormatting.MatchString(html)
+	titles := ""
+	if rich {
+		titles = strings.Join(richTextTitles(), "\n")
+	}
+	m.Log.Info("draft reply", "id", id, "reply_all", replyAll, "rich", rich)
+	return m.OSA(ctx, replyScript, acct, box, strconv.FormatInt(id, 10), html, strconv.FormatBool(replyAll), titles)
 }
+
+// richTextTitles returns the "Make Rich Text" menu title in every language Mail is localized to.
+var richTextTitles = sync.OnceValue(func() []string {
+	titles := []string{"Make Rich Text"}
+	out, err := exec.Command("/usr/bin/plutil", "-convert", "json", "-o", "-",
+		"/System/Applications/Mail.app/Contents/Resources/Compose.loctable").Output()
+	var table map[string]map[string]any
+	if err != nil || json.Unmarshal(out, &table) != nil {
+		return titles
+	}
+	for _, strs := range table {
+		if t, ok := strs["MakeTextRich"].(string); ok && !slices.Contains(titles, t) {
+			titles = append(titles, t)
+		}
+	}
+	return titles
+})

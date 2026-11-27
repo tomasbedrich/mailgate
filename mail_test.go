@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -167,5 +168,26 @@ func TestEmlxText(t *testing.T) {
 	}
 	if !strings.Contains(got, "Sídlo soudu") || !strings.Contains(got, "Krajský soud & spol.") || strings.Contains(got, "color") {
 		t.Errorf("emlxText = %q", got)
+	}
+}
+
+func TestRichTextTitles(t *testing.T) {
+	got := richTextTitles()
+	if !slices.Contains(got, "Make Rich Text") || !slices.Contains(got, "Převést na formát RTF") {
+		t.Errorf("richTextTitles = %q", got)
+	}
+}
+
+func TestFormattingDetection(t *testing.T) {
+	for html, want := range map[string]bool{
+		"<p>Ahoj</p><p>díky</p>":     false,
+		"<p>a<br>b</p>":              false,
+		"<p>je to <b>hotové</b></p>": true,
+		"<UL><li>x</li></UL>":        true,
+		`<a href="x">odkaz</a>`:      true,
+	} {
+		if got := reFormatting.MatchString(html); got != want {
+			t.Errorf("%q: got %v", html, got)
+		}
 	}
 }

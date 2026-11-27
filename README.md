@@ -21,7 +21,8 @@ sandbox and serves MCP over HTTP on `127.0.0.1:8788`. The macOS privacy permissi
   never spliced into script source.
 - **Reply** creates the reply in Mail (correct thread, receiving account, Mail's own quote), pastes
   the HTML text at the cursor via the clipboard, saves it to Drafts and leaves the window open.
-  The clipboard is overwritten.
+  The clipboard is overwritten. A reply that Mail opens as plain text stays plain unless the HTML
+  has formatting (bold, italics, lists, links); then mailgate clicks Format > Make Rich Text first.
 
 ## Threat model
 
