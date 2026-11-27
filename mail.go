@@ -74,7 +74,7 @@ end run
 
 // Mail has no scripting API for rich text, so the HTML goes through the clipboard and is pasted at
 // the cursor, which Mail puts above its own quote of the original. A plain-text reply is switched to
-// rich text first when the HTML has formatting: the "Make Rich Text" menu item exists only then.
+// rich text first when the HTML has formatting, via the Shift-Cmd-T toggle when it reads "Make Rich Text".
 const replyScript = `
 use AppleScript version "2.4"
 use scripting additions
@@ -94,24 +94,35 @@ on run argv
     if name of front window is not subj then error "Reply window did not come to front, nothing was pasted."
   end tell
   delay 0.5
+  set richState to ""
   if richTitles is not "" then
     set richTitles to paragraphs of richTitles
+    set richState to "; rich text: Shift-Cmd-T menu item not found"
     tell application "System Events" to tell process "Mail"
       repeat with mbi in menu bar items of menu bar 1
         try
-          set names to name of menu items of menu 1 of mbi
+          set chars to value of attribute "AXMenuItemCmdChar" of menu items of menu 1 of mbi
+          set mods to value of attribute "AXMenuItemCmdModifiers" of menu items of menu 1 of mbi
         on error
-          set names to {}
+          set chars to {}
         end try
-        set found to false
-        repeat with i from 1 to count of names
-          if item i of names is in richTitles then
-            click menu item i of menu 1 of mbi
-            set found to true
+        repeat with i from 1 to count of chars
+          if item i of chars is "T" and item i of mods is 1 then
+            -- Mail updates the item's title (make rich / make plain) only when the menu opens.
+            click mbi
+            delay 0.3
+            set t to name of menu item i of menu 1 of mbi
+            if t is in richTitles then
+              click menu item i of menu 1 of mbi
+              set richState to "; switched to rich text"
+            else
+              key code 53
+              set richState to "; already rich text (" & t & ")"
+            end if
             exit repeat
           end if
         end repeat
-        if found then exit repeat
+        if richState does not contain "not found" then exit repeat
       end repeat
     end tell
     delay 0.5
@@ -125,7 +136,7 @@ on run argv
     delay 0.5
     keystroke "s" using command down
   end tell
-  return "Draft saved in the thread and left open in Mail: " & subj
+  return "Draft saved in the thread and left open in Mail: " & subj & richState
 end run
 ` + findMessageHandler
 
