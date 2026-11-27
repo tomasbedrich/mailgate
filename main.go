@@ -76,7 +76,8 @@ func newServer(m *Mail, log *slog.Logger) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "reply_to_message",
 		Description: "Draft a reply in the message's thread, from the account that received it, with Mail's own quote " +
-			"of the original. The draft is saved to Drafts and left open in Mail for the user to edit and send. Never sends.",
+			"of the original. Mail adds the account's signature below the text, so do not write a sign-off or signature. " +
+			"The draft is saved to Drafts and left open in Mail for the user to edit and send. Never sends.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false), OpenWorldHint: ptr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ReplyIn) (*mcp.CallToolResult, any, error) {
 		return result(log, "reply_to_message")(m.Reply(ctx, in.ID, in.HTML, in.ReplyAll))
