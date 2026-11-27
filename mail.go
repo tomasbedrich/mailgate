@@ -85,6 +85,8 @@ on run argv
   set m to my findMessage(acctName, boxPath, msgId)
   tell application "Mail"
     activate
+    -- Without a font the pasted HTML renders in the HTML default, unlike text typed in Mail.
+    set htmlText to "<div style=\"font-family: '" & message font & "'; font-size: " & (message font size as integer) & "px\">" & htmlText & "</div>"
     set r to reply m opening window yes reply to all (replyAll is "true")
     set subj to subject of r
     repeat 20 times
