@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -56,9 +57,9 @@ func newServer(m *Mail, log *slog.Logger) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "find_messages",
-		Description: "Search Apple Mail messages in all accounts and mailboxes, newest first. Messages whose body " +
-			"contains all query words (Spotlight) are included too. One message per line, tab-separated: " +
-			"id, date received, sender, subject, account, mailbox, read/unread.",
+		Description: "Search Apple Mail messages in all accounts and mailboxes, newest first. A message matches when " +
+			"every query word occurs in its subject, sender or recipients, or every word starts a word in its body. " +
+			"One message per line, tab-separated: id, date received, sender, subject, account, mailbox (Gmail: labels), read/unread.",
 		Annotations: ro,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in FindIn) (*mcp.CallToolResult, any, error) {
 		return result(log, "find_messages")(m.Find(ctx, in))
@@ -98,7 +99,9 @@ func main() {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 		defer stop()
 		log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-		srv := newServer(NewMail(home+"/Library/Mail", log), log)
+		idx := &Index{Path: home + "/Library/Application Support/mailgate/bodies.db", Root: home + "/Library/Mail", Log: log}
+		go idx.Run(ctx, 5*time.Minute)
+		srv := newServer(NewMail(idx.Root, idx.Path, log), log)
 		h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv },
 			&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, Logger: log})
 		// The SDK rejects non-localhost Host headers (DNS rebinding); this blocks browser cross-origin requests.
