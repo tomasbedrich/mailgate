@@ -1,0 +1,84 @@
+# mailgate
+
+Gives AI coding agents (Claude Code, also sandboxed by nono inside T3 Code) access to Apple Mail:
+search all accounts, read messages and draft replies in the original thread. It never sends mail.
+
+Sandboxed agents cannot send Apple Events to Mail, so mailgate runs as a LaunchAgent outside the
+sandbox and serves MCP over HTTP on `127.0.0.1:8788`. The macOS privacy permissions belong to
+`/usr/local/bin/mailgate`, not to the agent.
+
+## How it works
+
+- **Search** reads Mail's own database (`~/Library/Mail/V*/MailData/Envelope Index`, read-only):
+  all accounts and mailboxes, newest first, case and diacritics insensitive ("plzen" finds
+  "Plzeň"). Every query word must occur in the subject, sender or recipients; messages whose body
+  matches in Spotlight are added.
+- **Read** and **reply** use fixed AppleScripts; tool arguments are passed as script arguments,
+  never spliced into script source.
+- **Reply** creates the reply in Mail (correct thread, receiving account, Mail's own quote), pastes
+  the HTML text at the cursor via the clipboard, saves it to Drafts and leaves the window open.
+  The clipboard is overwritten.
+
+## Threat model
+
+Any local process of your user can call the endpoint, as it could run `osascript` itself. Browser
+requests are rejected (cross-origin and DNS-rebinding protection). The agent can read all mail and
+create drafts, but nothing is sent without you pressing Send.
+
+## Install
+
+Prerequisites: macOS, Go 1.26.4 or newer.
+
+```sh
+make install
+```
+
+Builds `bin/mailgate` (ad-hoc signed, hardened runtime), installs it to `/usr/local/bin/mailgate`
+(asks for sudo) and starts the LaunchAgent `cz.tbedrich.mailgate`. Logs: `~/Library/Logs/mailgate.log`.
+
+Then in System Settings > Privacy & Security add `/usr/local/bin/mailgate` (Cmd+Shift+G in the file
+dialog) to **Full Disk Access** and **Accessibility**, and restart it:
+
+```sh
+launchctl kickstart -k gui/$(id -u)/cz.tbedrich.mailgate
+```
+
+The first search asks to let mailgate control Mail, the first reply to control System Events - allow both.
+
+## Claude Code setup
+
+```sh
+CLAUDE_CONFIG_DIR=~/.claude claude mcp add --scope user --transport http apple-mail http://127.0.0.1:8788/
+```
+
+Repeat with each other `CLAUDE_CONFIG_DIR` you use.
+
+## Smoke test
+
+Ask the agent:
+
+1. "List my mailboxes." - every Mail account appears.
+2. "Find e-mails from <name without diacritics>." - finds senders written with diacritics.
+3. "Find e-mails mentioning <a word only in a message body>." - found via Spotlight.
+4. "Read the newest one." - headers and body.
+5. "Draft a reply with a bold word and two bullets." - a reply window opens in the thread with
+   formatting and the quote below; the draft is in Drafts; nothing is sent.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---------|-----|
+| `Mail database not readable` | Grant Full Disk Access to `/usr/local/bin/mailgate`, then `launchctl kickstart -k gui/$(id -u)/cz.tbedrich.mailgate` |
+| `Not authorized to send Apple events` | Privacy & Security > Automation > mailgate: enable Mail and System Events |
+| Reply window opens but stays empty | Grant Accessibility to `/usr/local/bin/mailgate` |
+| New or renamed account missing | `launchctl kickstart -k gui/$(id -u)/cz.tbedrich.mailgate` (account names are cached) |
+| Body search finds nothing | Spotlight must index Mail (System Settings > Spotlight) |
+
+## Upgrade
+
+`git pull && make install`. The new binary has a new ad-hoc signature, so macOS may ask again or
+need Full Disk Access and Accessibility toggled off and on.
+
+## Uninstall
+
+`make uninstall`, then follow the printed manual cleanup.
