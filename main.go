@@ -25,10 +25,26 @@ type IDIn struct {
 	ID int64 `json:"id" jsonschema:"message id from find_messages"`
 }
 
+type AttachmentIn struct {
+	ID int64 `json:"id" jsonschema:"message id from find_messages"`
+	N  int   `json:"n" jsonschema:"attachment number from the list at the end of get_message"`
+}
+
 type ReplyIn struct {
-	ID       int64  `json:"id" jsonschema:"message id from find_messages"`
-	HTML     string `json:"html" jsonschema:"reply text as an HTML fragment. Only <p> and <br> keep a plain-text reply plain; <b>, <i>, <ul>/<ol> with <li> or <a> switch it to rich text"`
-	ReplyAll bool   `json:"reply_all,omitempty" jsonschema:"reply to all recipients"`
+	ID          int64    `json:"id" jsonschema:"message id from find_messages"`
+	HTML        string   `json:"html" jsonschema:"reply text as an HTML fragment. Only <p> and <br> keep a plain-text message plain; <b>, <i>, <ul>/<ol> with <li> or <a> switch it to rich text"`
+	ReplyAll    bool     `json:"reply_all,omitempty" jsonschema:"reply to all recipients"`
+	Attachments []string `json:"attachments,omitempty" jsonschema:"absolute paths of files to attach"`
+}
+
+type ComposeIn struct {
+	To          []string `json:"to" jsonschema:"recipient addresses"`
+	Cc          []string `json:"cc,omitempty" jsonschema:"cc addresses"`
+	Bcc         []string `json:"bcc,omitempty" jsonschema:"bcc addresses"`
+	Subject     string   `json:"subject"`
+	HTML        string   `json:"html" jsonschema:"message text as an HTML fragment. Only <p> and <br> keep a plain-text message plain; <b>, <i>, <ul>/<ol> with <li> or <a> switch it to rich text"`
+	From        string   `json:"from,omitempty" jsonschema:"sender address of one of the Mail accounts, e.g. Name <me@example.com>; empty = Mail's default account"`
+	Attachments []string `json:"attachments,omitempty" jsonschema:"absolute paths of files to attach"`
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -67,10 +83,23 @@ func newServer(m *Mail, log *slog.Logger) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_message",
-		Description: "Get headers and plain-text body of one Apple Mail message.",
+		Description: "Get headers, plain-text body and a numbered list of attachments of one Apple Mail message.",
 		Annotations: ro,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in IDIn) (*mcp.CallToolResult, any, error) {
 		return result(log, "get_message")(m.Get(ctx, in.ID))
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "get_attachment",
+		Description: "Read one attachment of a message: text files as text, PDF and Word/RTF/ODT converted to text, " +
+			"PNG/JPEG/GIF/WebP as an image.",
+		Annotations: ro,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in AttachmentIn) (*mcp.CallToolResult, any, error) {
+		c, err := m.Attachment(ctx, in.ID, in.N)
+		if err != nil {
+			return result(log, "get_attachment")("", err)
+		}
+		return &mcp.CallToolResult{Content: c}, nil, nil
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -80,7 +109,16 @@ func newServer(m *Mail, log *slog.Logger) *mcp.Server {
 			"The draft is saved to Drafts and left open in Mail for the user to edit and send. Never sends.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false), OpenWorldHint: ptr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ReplyIn) (*mcp.CallToolResult, any, error) {
-		return result(log, "reply_to_message")(m.Reply(ctx, in.ID, in.HTML, in.ReplyAll))
+		return result(log, "reply_to_message")(m.Reply(ctx, in))
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "compose_message",
+		Description: "Draft a new message. Mail adds the account's signature below the text, so do not write a sign-off " +
+			"or signature. The draft is saved to Drafts and left open in Mail for the user to edit and send. Never sends.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false), OpenWorldHint: ptr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ComposeIn) (*mcp.CallToolResult, any, error) {
+		return result(log, "compose_message")(m.Compose(ctx, in))
 	})
 	return s
 }
