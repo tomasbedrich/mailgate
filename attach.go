@@ -3,43 +3,27 @@ package main
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"mime"
 	"mime/multipart"
 	"net/textproto"
+	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"golang.org/x/text/encoding/htmlindex"
 )
 
-const (
-	maxAttachment = 25 << 20
-	maxImage      = 5 << 20 // larger images are rejected by the model API
-)
-
-const pdfTextScript = `
-use framework "Quartz"
-on run argv
-  set d to current application's PDFDocument's alloc()'s initWithURL:(current application's NSURL's fileURLWithPath:(item 2 of argv))
-  if d is missing value then error "not a readable PDF"
-  set t to d's |string|()
-  if t is missing value then return ""
-  return t as text
-end run
-`
+const maxAttachment = 25 << 20
 
 type attachment struct {
-	Name, Type, Charset, Part string
-	Data                      []byte
+	Name, Type, Part string
+	Data             []byte
 }
 
 // emlxAttachments lists the attachments of an .emlx file. In a .partial.emlx the attachment parts
@@ -125,7 +109,7 @@ func collectAttachments(h textproto.MIMEHeader, body io.Reader, part string, out
 		return
 	}
 	data, _ := io.ReadAll(io.LimitReader(decodeTransfer(h, body), maxAttachment))
-	*out = append(*out, attachment{Name: filepath.Base(name), Type: mt, Charset: params["charset"], Part: part, Data: data})
+	*out = append(*out, attachment{Name: filepath.Base(name), Type: mt, Part: part, Data: data})
 }
 
 // emlxPath finds the message file under its account's directory.
@@ -177,8 +161,8 @@ func attachmentList(as []attachment) string {
 	return strings.Join(lines, "\n")
 }
 
-// Attachment returns attachment n (1-based) as text, or as an image the model can see.
-func (m *Mail) Attachment(ctx context.Context, id int64, n int) ([]mcp.Content, error) {
+// Attachment returns attachment n (1-based) unchanged, as an embedded resource with its MIME type.
+func (m *Mail) Attachment(ctx context.Context, id int64, n int) (*mcp.EmbeddedResource, error) {
 	as, err := m.attachments(ctx, id)
 	if err != nil {
 		return nil, err
@@ -191,59 +175,6 @@ func (m *Mail) Attachment(ctx context.Context, id int64, n int) ([]mcp.Content, 
 		return nil, fmt.Errorf("%s is not downloaded, open the message in Mail first", a.Name)
 	}
 	m.Log.Info("read attachment", "id", id, "n", n, "type", a.Type, "bytes", len(a.Data))
-	return m.render(ctx, a)
-}
-
-func (m *Mail) render(ctx context.Context, a attachment) ([]mcp.Content, error) {
-	var err error
-	ext := strings.ToLower(filepath.Ext(a.Name))
-	var text string
-	switch {
-	case slices.Contains([]string{"image/png", "image/jpeg", "image/gif", "image/webp"}, a.Type):
-		if len(a.Data) > maxImage {
-			return nil, fmt.Errorf("%s is %d MB, images over 5 MB are not supported", a.Name, len(a.Data)>>20)
-		}
-		return []mcp.Content{&mcp.ImageContent{Data: a.Data, MIMEType: a.Type}}, nil
-	case a.Type == "application/pdf" || ext == ".pdf":
-		text, err = withTempFile(a.Data, ".pdf", func(p string) (string, error) { return m.OSA(ctx, pdfTextScript, p) })
-		if err == nil && strings.TrimSpace(text) == "" {
-			err = errors.New(a.Name + " has no text layer (scanned PDF?)")
-		}
-	case slices.Contains([]string{".doc", ".docx", ".rtf", ".odt", ".wordml", ".webarchive"}, ext):
-		text, err = withTempFile(a.Data, ext, func(p string) (string, error) {
-			out, err := exec.CommandContext(ctx, "/usr/bin/textutil", "-convert", "txt", "-stdout", p).Output()
-			return string(out), err
-		})
-	case strings.HasPrefix(a.Type, "text/") || strings.HasPrefix(a.Type, "message/") ||
-		strings.HasSuffix(a.Type, "json") || strings.HasSuffix(a.Type, "xml") ||
-		slices.Contains([]string{".txt", ".csv", ".json", ".xml", ".md", ".ics", ".log", ".eml", ".html"}, ext):
-		text = string(a.Data)
-		if e, err := htmlindex.Get(a.Charset); err == nil && a.Charset != "" {
-			if b, err := e.NewDecoder().Bytes(a.Data); err == nil {
-				text = string(b)
-			}
-		}
-	default:
-		err = fmt.Errorf("cannot read %s (%s): supported are text, images, PDF and Word/RTF/ODT", a.Name, a.Type)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if len(text) > 200000 {
-		text = text[:200000] + "\n[truncated]"
-	}
-	return []mcp.Content{&mcp.TextContent{Text: text}}, nil
-}
-
-func withTempFile(data []byte, ext string, f func(path string) (string, error)) (string, error) {
-	dir, err := os.MkdirTemp("", "mailgate")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(dir)
-	p := filepath.Join(dir, "attachment"+ext)
-	if err := os.WriteFile(p, data, 0o600); err != nil {
-		return "", err
-	}
-	return f(p)
+	u := &url.URL{Scheme: "mailgate", Host: "attachment", Path: fmt.Sprintf("/%d/%d/%s", id, n, a.Name)}
+	return &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: u.String(), MIMEType: a.Type, Blob: a.Data}}, nil
 }

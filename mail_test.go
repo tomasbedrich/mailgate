@@ -12,8 +12,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestFold(t *testing.T) {
@@ -25,7 +23,7 @@ func TestFold(t *testing.T) {
 }
 
 func TestScriptsCompile(t *testing.T) {
-	for name, s := range map[string]string{"accounts": listAccountsScript, "get": getMessageScript, "reply": replyScript, "compose": composeScript, "pdf": pdfTextScript} {
+	for name, s := range map[string]string{"accounts": listAccountsScript, "get": getMessageScript, "reply": replyScript, "compose": composeScript} {
 		if out, err := exec.Command("/usr/bin/osacompile", "-o", filepath.Join(t.TempDir(), "s.scpt"), "-e", s).CombinedOutput(); err != nil {
 			t.Errorf("%s: %v %s", name, err, out)
 		}
@@ -234,38 +232,18 @@ func TestAttachment(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeEmlx(t, filepath.Join(msgs, "11.emlx"), attachMessage)
-	c, err := m.Attachment(context.Background(), 11, 1)
+	r, err := m.Attachment(context.Background(), 11, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if txt := c[0].(*mcp.TextContent).Text; txt != "a,č\n" {
-		t.Errorf("csv = %q", txt)
+	if c := r.Resource; string(c.Blob) != "a,\xe8\n" || c.MIMEType != "text/csv" || c.URI != "mailgate://attachment/11/1/p%C5%99%C3%ADloha.csv" {
+		t.Errorf("got %q %q %q", c.URI, c.MIMEType, c.Blob)
 	}
 	if _, err := m.Attachment(context.Background(), 11, 3); err == nil {
 		t.Error("attachment 3 of 2: want error")
 	}
 	if _, err := m.Attachment(context.Background(), 10, 1); err == nil {
 		t.Error("message without attachments: want error")
-	}
-}
-
-func TestDocxToText(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("Smlouva o dílo"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.Command("/usr/bin/textutil", "-convert", "docx", filepath.Join(dir, "a.txt")).CombinedOutput(); err != nil {
-		t.Fatalf("%v %s", err, out)
-	}
-	docx, err := os.ReadFile(filepath.Join(dir, "a.docx"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := attachment{Name: "a.docx", Type: "application/octet-stream", Data: docx}
-	m := &Mail{Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	c, err := m.render(context.Background(), a)
-	if err != nil || !strings.Contains(c[0].(*mcp.TextContent).Text, "Smlouva o dílo") {
-		t.Errorf("docx = %v, %v", c, err)
 	}
 }
 
