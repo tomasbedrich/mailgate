@@ -91,15 +91,15 @@ func newServer(m *Mail, log *slog.Logger) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "get_attachment",
-		Description: "Read one attachment of a message: text files as text, PDF and Word/RTF/ODT converted to text, " +
-			"PNG/JPEG/GIF/WebP as an image.",
+		Description: "Get one attachment of a message as the original file: an embedded resource with its MIME type, " +
+			"the file name at the end of its URI.",
 		Annotations: ro,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in AttachmentIn) (*mcp.CallToolResult, any, error) {
-		c, err := m.Attachment(ctx, in.ID, in.N)
+		r, err := m.Attachment(ctx, in.ID, in.N)
 		if err != nil {
 			return result(log, "get_attachment")("", err)
 		}
-		return &mcp.CallToolResult{Content: c}, nil, nil
+		return &mcp.CallToolResult{Content: []mcp.Content{r}}, nil, nil
 	})
 
 	mcp.AddTool(s, &mcp.Tool{

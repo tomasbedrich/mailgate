@@ -29,9 +29,8 @@ sandbox and serves MCP over HTTP on `127.0.0.1:8788`. The macOS privacy permissi
 - **Attachments to send** are pasted after the text as file URLs (the clipboard again), the way a
   file pasted from Finder is attached.
 - **Reading attachments** parses the message's `.emlx` file; for messages Mail stores as
-  `.partial.emlx` the files come from its `Attachments` folder. Text comes as text, PDF via PDFKit
-  and Word/RTF/ODT via `textutil` as text, PNG/JPEG/GIF/WebP as images. An attachment Mail has not
-  downloaded yet must be opened in Mail first.
+  `.partial.emlx` the files come from its `Attachments` folder. The file is returned unchanged as an
+  MCP embedded resource. An attachment Mail has not downloaded yet must be opened in Mail first.
 
 ## Threat model
 
@@ -81,7 +80,7 @@ Ask the agent:
 4. "Read the newest one." - headers and body.
 5. "Draft a reply with a bold word and two bullets." - a reply window opens in the thread with
    formatting and the quote below; the draft is in Drafts; nothing is sent.
-6. "Read the attachment of <a message with a PDF>." - the PDF text.
+6. "Get the attachment of <a message with a PDF>." - the PDF file.
 7. "Write a new e-mail to me with <a file> attached." - a new message window with the text and the
    attachment; the draft is in Drafts; nothing is sent.
 
