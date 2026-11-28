@@ -119,22 +119,28 @@ on run argv
   my waitForWindow(subj)
   set sigState to my dropDuplicateSignature(r, plainText)
   -- A new message opens with the cursor in the To field.
-  tell application "System Events" to tell process "Mail"
-    set bodyArea to missing value
-    repeat with e in (entire contents of front window)
-      try
-        if role of e is "AXWebArea" then
-          set bodyArea to e
-          exit repeat
-        end if
-      end try
-    end repeat
-    if bodyArea is missing value then error "Message body not found in the new message window, nothing was pasted."
-    set focused of bodyArea to true
-  end tell
+  tell application "System Events" to set bodyArea to my findWebArea(front window of process "Mail", 0)
+  if bodyArea is missing value then error "Message body not found in the new message window, nothing was pasted."
+  tell application "System Events" to set focused of bodyArea to true
   set richState to my pasteAndSave(htmlText, richTitles, attachPaths)
   return "New message saved to Drafts and left open in Mail: " & subj & richState & sigState
 end run
+
+-- entire contents does not reach the message body of a new message window.
+on findWebArea(e, depth)
+  tell application "System Events"
+    try
+      if role of e is "AXWebArea" then return e
+      if depth < 8 then
+        repeat with c in (UI elements of e)
+          set r to my findWebArea(c, depth + 1)
+          if r is not missing value then return r
+        end repeat
+      end if
+    end try
+  end tell
+  return missing value
+end findWebArea
 ` + draftHandlers
 
 // Mail has no scripting API for rich text, so the HTML goes through the clipboard and is pasted at
