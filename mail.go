@@ -73,41 +73,105 @@ on run argv
 end run
 ` + findMessageHandler
 
-// Mail has no scripting API for rich text, so the HTML goes through the clipboard and is pasted at
-// the cursor, which Mail puts above its own quote of the original. A plain-text reply is switched to
-// rich text first when the HTML has formatting, via the Shift-Cmd-T toggle when it reads "Make Rich Text".
 const replyScript = `
 use AppleScript version "2.4"
 use scripting additions
 use framework "AppKit"
 
 on run argv
-  set {_x, acctName, boxPath, msgId, htmlText, replyAll, richTitles, plainText} to argv
+  set {_x, acctName, boxPath, msgId, htmlText, replyAll, richTitles, plainText, attachPaths} to argv
   set m to my findMessage(acctName, boxPath, msgId)
   tell application "Mail"
     activate
-    -- Without a font the pasted HTML renders in the HTML default, unlike text typed in Mail.
-    set htmlText to "<div style=\"font-family: '" & message font & "'; font-size: " & (message font size as integer) & "px\">" & htmlText & "</div>"
     set r to reply m opening window yes reply to all (replyAll is "true")
     set subj to subject of r
+  end tell
+  my waitForWindow(subj)
+  set sigState to my dropDuplicateSignature(r, plainText)
+  set richState to my pasteAndSave(htmlText, richTitles, attachPaths)
+  return "Draft saved in the thread and left open in Mail: " & subj & richState & sigState
+end run
+` + findMessageHandler + draftHandlers
+
+const composeScript = `
+use AppleScript version "2.4"
+use scripting additions
+use framework "AppKit"
+
+on run argv
+  set {_x, sndr, toList, ccList, bccList, subj, htmlText, richTitles, plainText, attachPaths} to argv
+  tell application "Mail"
+    activate
+    set r to make new outgoing message with properties {subject:subj, visible:true}
+    if sndr is not "" then set sender of r to sndr
+    tell r
+      repeat with a in paragraphs of toList
+        make new to recipient at end of to recipients with properties {address:(contents of a)}
+      end repeat
+      repeat with a in paragraphs of ccList
+        make new cc recipient at end of cc recipients with properties {address:(contents of a)}
+      end repeat
+      repeat with a in paragraphs of bccList
+        make new bcc recipient at end of bcc recipients with properties {address:(contents of a)}
+      end repeat
+    end tell
+  end tell
+  my waitForWindow(subj)
+  set sigState to my dropDuplicateSignature(r, plainText)
+  -- A new message opens with the cursor in the To field.
+  tell application "System Events" to tell process "Mail"
+    set bodyArea to missing value
+    repeat with e in (entire contents of front window)
+      try
+        if role of e is "AXWebArea" then
+          set bodyArea to e
+          exit repeat
+        end if
+      end try
+    end repeat
+    if bodyArea is missing value then error "Message body not found in the new message window, nothing was pasted."
+    set focused of bodyArea to true
+  end tell
+  set richState to my pasteAndSave(htmlText, richTitles, attachPaths)
+  return "New message saved to Drafts and left open in Mail: " & subj & richState & sigState
+end run
+` + draftHandlers
+
+// Mail has no scripting API for rich text, so the HTML goes through the clipboard and is pasted at
+// the cursor, which in a reply Mail puts above its own quote of the original. A plain-text draft is
+// switched to rich text first when the HTML has formatting, via the Shift-Cmd-T toggle when it reads
+// "Make Rich Text". Attachments are pasted as file URLs after the text.
+const draftHandlers = `
+on waitForWindow(subj)
+  tell application "Mail"
     repeat 20 times
-      if name of front window is subj then exit repeat
+      if name of front window is subj then return
       delay 0.5
     end repeat
-    if name of front window is not subj then error "Reply window did not come to front, nothing was pasted."
-    -- The text already signs off with the account signature's first line: drop Mail's copy.
-    set sigState to ""
+  end tell
+  error "Draft window did not come to front, nothing was pasted."
+end waitForWindow
+
+-- The text already signs off with the account signature's first line: drop Mail's copy.
+on dropDuplicateSignature(r, plainText)
+  tell application "Mail"
     try
       set sig to message signature of r
       if sig is not missing value then
         set sigFirst to first paragraph of (content of sig as text)
         if sigFirst is not "" and plainText contains sigFirst then
           set message signature of r to missing value
-          set sigState to "; Mail signature removed, the text already contains it"
+          return "; Mail signature removed, the text already contains it"
         end if
       end if
     end try
   end tell
+  return ""
+end dropDuplicateSignature
+
+on pasteAndSave(htmlText, richTitles, attachPaths)
+  -- Without a font the pasted HTML renders in the HTML default, unlike text typed in Mail.
+  tell application "Mail" to set htmlText to "<div style=\"font-family: '" & message font & "'; font-size: " & (message font size as integer) & "px\">" & htmlText & "</div>"
   delay 0.5
   set richState to ""
   if richTitles is not "" then
@@ -148,12 +212,27 @@ on run argv
   tell application "System Events"
     if not (frontmost of process "Mail") then error "Mail is not frontmost, nothing was pasted."
     keystroke "v" using command down
-    delay 0.5
-    keystroke "s" using command down
   end tell
-  return "Draft saved in the thread and left open in Mail: " & subj & richState & sigState
-end run
-` + findMessageHandler
+  delay 0.5
+  set attachState to ""
+  if attachPaths is not "" then
+    set urls to current application's NSMutableArray's array()
+    repeat with p in paragraphs of attachPaths
+      urls's addObject:(current application's NSURL's fileURLWithPath:(contents of p))
+    end repeat
+    pb's clearContents()
+    pb's writeObjects:urls
+    tell application "System Events"
+      if not (frontmost of process "Mail") then error "Mail is not frontmost, attachments were not pasted."
+      keystroke "v" using command down
+    end tell
+    delay 1
+    set attachState to "; " & (count of urls) & " attachment(s) pasted"
+  end if
+  tell application "System Events" to keystroke "s" using command down
+  return richState & attachState
+end pasteAndSave
+`
 
 // Gmail keeps each message once in All Mail; INBOX, Sent and other folders are labels.
 const searchSQL = `SELECT m.ROWID, m.date_received, a.comment, a.address, s.subject, mb.url, m.read,
@@ -419,22 +498,27 @@ JOIN mailboxes lb ON lb.ROWID = l.mailbox_id WHERE l.message_id = m.ROWID AND fo
 	return strings.Join(out, "\n"), nil
 }
 
+func (m *Mail) mailboxURL(ctx context.Context, id int64) (string, error) {
+	db, _, err := m.db(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	var box string
+	err = db.QueryRowContext(ctx, "SELECT mb.url FROM messages m JOIN mailboxes mb ON mb.ROWID = m.mailbox WHERE m.ROWID = ?", id).Scan(&box)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("no message with id %d", id)
+	}
+	return box, err
+}
+
 // locate returns the account name and mailbox path AppleScript needs to address a message.
 func (m *Mail) locate(ctx context.Context, id int64) (string, string, error) {
 	accts, err := m.accountNames(ctx)
 	if err != nil {
 		return "", "", err
 	}
-	db, _, err := m.db(ctx, false)
-	if err != nil {
-		return "", "", err
-	}
-	defer db.Close()
-	var box string
-	err = db.QueryRowContext(ctx, "SELECT mb.url FROM messages m JOIN mailboxes mb ON mb.ROWID = m.mailbox WHERE m.ROWID = ?", id).Scan(&box)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", fmt.Errorf("no message with id %d", id)
-	}
+	box, err := m.mailboxURL(ctx, id)
 	if err != nil {
 		return "", "", err
 	}
@@ -448,27 +532,75 @@ func (m *Mail) Get(ctx context.Context, id int64) (string, error) {
 		return "", err
 	}
 	out, err := m.OSA(ctx, getMessageScript, acct, box, strconv.FormatInt(id, 10))
+	if err != nil {
+		return "", err
+	}
 	if len(out) > 200000 {
 		out = out[:200000] + "\n[truncated]"
 	}
-	return out, err
+	as, err := m.attachments(ctx, id)
+	if err != nil {
+		m.Log.Warn("cannot list attachments", "id", id, "err", err)
+		return out + "\n\n[attachments not listed: " + err.Error() + "]", nil
+	}
+	if l := attachmentList(as); l != "" {
+		out += "\n\n" + l
+	}
+	return out, nil
 }
 
 var reFormatting = regexp.MustCompile(`(?i)<(b|strong|i|em|u|s|ul|ol|li|a|h[1-6]|blockquote|table|font|span\s[^>]*style)\b`)
 
-func (m *Mail) Reply(ctx context.Context, id int64, body string, replyAll bool) (string, error) {
-	acct, box, err := m.locate(ctx, id)
+// draftArgs returns the rich text menu titles to look for (none when the HTML has no formatting)
+// and the plain text of the HTML.
+func draftArgs(body string) (titles, plain string) {
+	if reFormatting.MatchString(body) {
+		titles = strings.Join(richTextTitles(), "\n")
+	}
+	return titles, html.UnescapeString(reTag.ReplaceAllString(body, " "))
+}
+
+func checkFiles(paths []string) error {
+	for _, p := range paths {
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("attachment path must be absolute: %s", p)
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("attachment is not a regular file: %s", p)
+		}
+	}
+	return nil
+}
+
+func (m *Mail) Reply(ctx context.Context, in ReplyIn) (string, error) {
+	if err := checkFiles(in.Attachments); err != nil {
+		return "", err
+	}
+	acct, box, err := m.locate(ctx, in.ID)
 	if err != nil {
 		return "", err
 	}
-	rich := reFormatting.MatchString(body)
-	titles := ""
-	if rich {
-		titles = strings.Join(richTextTitles(), "\n")
+	titles, plain := draftArgs(in.HTML)
+	m.Log.Info("draft reply", "id", in.ID, "reply_all", in.ReplyAll, "rich", titles != "", "attachments", len(in.Attachments))
+	return m.OSA(ctx, replyScript, acct, box, strconv.FormatInt(in.ID, 10), in.HTML, strconv.FormatBool(in.ReplyAll),
+		titles, plain, strings.Join(in.Attachments, "\n"))
+}
+
+func (m *Mail) Compose(ctx context.Context, in ComposeIn) (string, error) {
+	if len(in.To) == 0 || strings.TrimSpace(in.Subject) == "" {
+		return "", errors.New("to and subject are required")
 	}
-	m.Log.Info("draft reply", "id", id, "reply_all", replyAll, "rich", rich)
-	plain := html.UnescapeString(reTag.ReplaceAllString(body, " "))
-	return m.OSA(ctx, replyScript, acct, box, strconv.FormatInt(id, 10), body, strconv.FormatBool(replyAll), titles, plain)
+	if err := checkFiles(in.Attachments); err != nil {
+		return "", err
+	}
+	titles, plain := draftArgs(in.HTML)
+	m.Log.Info("draft new message", "to", len(in.To), "cc", len(in.Cc), "bcc", len(in.Bcc), "rich", titles != "", "attachments", len(in.Attachments))
+	return m.OSA(ctx, composeScript, in.From, strings.Join(in.To, "\n"), strings.Join(in.Cc, "\n"), strings.Join(in.Bcc, "\n"),
+		in.Subject, in.HTML, titles, plain, strings.Join(in.Attachments, "\n"))
 }
 
 // richTextTitles returns the "Make Rich Text" menu title in every language Mail is localized to.

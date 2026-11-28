@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestFold(t *testing.T) {
@@ -23,7 +25,7 @@ func TestFold(t *testing.T) {
 }
 
 func TestScriptsCompile(t *testing.T) {
-	for name, s := range map[string]string{"accounts": listAccountsScript, "get": getMessageScript, "reply": replyScript} {
+	for name, s := range map[string]string{"accounts": listAccountsScript, "get": getMessageScript, "reply": replyScript, "compose": composeScript, "pdf": pdfTextScript} {
 		if out, err := exec.Command("/usr/bin/osacompile", "-o", filepath.Join(t.TempDir(), "s.scpt"), "-e", s).CombinedOutput(); err != nil {
 			t.Errorf("%s: %v %s", name, err, out)
 		}
@@ -188,6 +190,94 @@ func TestFormattingDetection(t *testing.T) {
 	} {
 		if got := reFormatting.MatchString(html); got != want {
 			t.Errorf("%q: got %v", html, got)
+		}
+	}
+}
+
+// Part 2 is a base64 text file with an RFC 2231 name, part 3 a stub whose file Mail stored separately.
+const attachMessage = "Subject: x\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n" +
+	"--b\r\nContent-Type: text/plain\r\n\r\nbody\r\n" +
+	"--b\r\nContent-Type: text/csv; charset=iso-8859-2\r\nContent-Disposition: attachment; filename*=UTF-8''p%C5%99%C3%ADloha.csv\r\n" +
+	"Content-Transfer-Encoding: base64\r\n\r\nYSzoCg==\r\n" +
+	"--b\r\nContent-Type: application/pdf; name=\"=?utf-8?q?smlouva=2Epdf?=\"\r\nContent-Disposition: attachment\r\n\r\n" +
+	"--b--\r\n"
+
+func TestEmlxAttachments(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "Data")
+	msgs := filepath.Join(data, "Messages")
+	stored := filepath.Join(data, "Attachments", "7", "3")
+	for _, d := range []string{msgs, stored} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(stored, "smlouva.pdf"), []byte("%PDF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(msgs, "7.partial.emlx")
+	writeEmlx(t, p, attachMessage)
+	as, err := emlxAttachments(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := attachmentList(as)
+	want := "Attachments (read with get_attachment):\n1. příloha.csv (text/csv, 1 KB)\n2. smlouva.pdf (application/pdf, 1 KB)"
+	if got != want || string(as[1].Data) != "%PDF" || as[1].Part != "3" {
+		t.Errorf("got %q, part %q, data %q", got, as[1].Part, as[1].Data)
+	}
+}
+
+func TestAttachment(t *testing.T) {
+	m := fakeMail(t)
+	msgs := filepath.Join(m.Root, "V10", "BBB", "[Gmail].mbox", "All Mail.mbox", "Data", "Messages")
+	if err := os.MkdirAll(msgs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeEmlx(t, filepath.Join(msgs, "11.emlx"), attachMessage)
+	c, err := m.Attachment(context.Background(), 11, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if txt := c[0].(*mcp.TextContent).Text; txt != "a,č\n" {
+		t.Errorf("csv = %q", txt)
+	}
+	if _, err := m.Attachment(context.Background(), 11, 3); err == nil {
+		t.Error("attachment 3 of 2: want error")
+	}
+	if _, err := m.Attachment(context.Background(), 10, 1); err == nil {
+		t.Error("message without attachments: want error")
+	}
+}
+
+func TestDocxToText(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("Smlouva o dílo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("/usr/bin/textutil", "-convert", "docx", filepath.Join(dir, "a.txt")).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	docx, err := os.ReadFile(filepath.Join(dir, "a.docx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := attachment{Name: "a.docx", Type: "application/octet-stream", Data: docx}
+	m := &Mail{Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	c, err := m.render(context.Background(), a)
+	if err != nil || !strings.Contains(c[0].(*mcp.TextContent).Text, "Smlouva o dílo") {
+		t.Errorf("docx = %v, %v", c, err)
+	}
+}
+
+func TestCheckFiles(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "a.pdf")
+	os.WriteFile(f, nil, 0o600)
+	if err := checkFiles([]string{f}); err != nil {
+		t.Error(err)
+	}
+	for _, bad := range []string{"a.pdf", filepath.Dir(f), f + "x"} {
+		if checkFiles([]string{bad}) == nil {
+			t.Errorf("%s: want error", bad)
 		}
 	}
 }

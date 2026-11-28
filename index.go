@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -136,27 +137,48 @@ func (x *Index) Update(ctx context.Context) error {
 	return nil
 }
 
-// emlxText returns the searchable text of an .emlx file: a byte count line, the RFC 822 message, a plist.
-func emlxText(path string) (string, error) {
+// readEmlx parses an .emlx file: a byte count line, the RFC 822 message, a plist.
+func readEmlx(path string) (*mail.Message, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	defer f.Close()
 	r := bufio.NewReader(f)
 	line, err := r.ReadString('\n')
 	if err != nil {
-		return "", err
+		f.Close()
+		return nil, err
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(line), 10, 64)
 	if err != nil {
-		return "", err
+		f.Close()
+		return nil, err
 	}
-	msg, err := mail.ReadMessage(io.LimitReader(r, n))
+	b, err := io.ReadAll(io.LimitReader(r, n))
+	f.Close()
+	if err != nil {
+		return nil, err
+	}
+	return mail.ReadMessage(bytes.NewReader(b))
+}
+
+// emlxText returns the searchable text of an .emlx file.
+func emlxText(path string) (string, error) {
+	msg, err := readEmlx(path)
 	if err != nil {
 		return "", err
 	}
 	return partText(textproto.MIMEHeader(msg.Header), msg.Body, 0), nil
+}
+
+func decodeTransfer(h textproto.MIMEHeader, body io.Reader) io.Reader {
+	switch strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding"))) {
+	case "quoted-printable":
+		return quotedprintable.NewReader(body)
+	case "base64":
+		return base64.NewDecoder(base64.StdEncoding, body)
+	}
+	return body
 }
 
 var (
@@ -174,12 +196,7 @@ func partText(h textproto.MIMEHeader, body io.Reader, depth int) string {
 	if err != nil {
 		mt, params = "text/plain", nil
 	}
-	switch strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding"))) {
-	case "quoted-printable":
-		body = quotedprintable.NewReader(body)
-	case "base64":
-		body = base64.NewDecoder(base64.StdEncoding, body)
-	}
+	body = decodeTransfer(h, body)
 	switch {
 	case strings.HasPrefix(mt, "multipart/"):
 		mr := multipart.NewReader(body, params["boundary"])
