@@ -85,3 +85,15 @@ func built(t *testing.T, d *draft) (plain, htm, ct string) {
 	textParts(textproto.MIMEHeader(m.Header), m.Body, &plain, &htm, 0)
 	return strings.ReplaceAll(plain, "\r\n", "\n"), htm, m.Header.Get("Content-Type")
 }
+
+func TestDecodeHeader(t *testing.T) {
+	for in, want := range map[string]string{
+		"=?iso-8859-2?q?Sch=F9ze?=": "Schůze",
+		"=?utf-8?q?Sch=C5=AFze?= x": "Schůze x",
+		"=?x-unknown?q?abc?=":       "=?x-unknown?q?abc?=",
+	} {
+		if got := decodeHeader(in); got != want {
+			t.Errorf("%q: got %q, want %q", in, got, want)
+		}
+	}
+}

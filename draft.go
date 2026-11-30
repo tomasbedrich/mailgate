@@ -380,7 +380,7 @@ func quoteOf(orig *mail.Message) (attribution, text, htm string) {
 		htm = strings.ReplaceAll(html.EscapeString(plain), "\n", "<br>")
 	}
 	sender := orig.Header.Get("From")
-	if as, err := orig.Header.AddressList("From"); err == nil && len(as) > 0 {
+	if as, err := (&mail.AddressParser{WordDecoder: wordDecoder}).ParseList(sender); err == nil && len(as) > 0 {
 		sender = as[0].Address
 		if as[0].Name != "" {
 			sender = as[0].Name + " <" + as[0].Address + ">"
@@ -392,6 +392,23 @@ func quoteOf(orig *mail.Message) (attribution, text, htm string) {
 		attribution = "On " + t.Format("2. 1. 2006") + ", at " + t.Format("15:04") + ", " + attribution
 	}
 	return attribution, text, htm
+}
+
+// wordDecoder decodes RFC 2047 words in any charset, not only UTF-8 and ISO-8859-1.
+var wordDecoder = &mime.WordDecoder{CharsetReader: func(charset string, r io.Reader) (io.Reader, error) {
+	e, err := htmlindex.Get(charset)
+	if err != nil {
+		return nil, err
+	}
+	return e.NewDecoder().Reader(r), nil
+}}
+
+// decodeHeader returns the header decoded, or unchanged when it cannot be decoded.
+func decodeHeader(s string) string {
+	if d, err := wordDecoder.DecodeHeader(s); err == nil {
+		return d
+	}
+	return s
 }
 
 func parseAddrs(ss []string) []*mail.Address {
@@ -410,7 +427,11 @@ func parseAddrs(ss []string) []*mail.Address {
 // To and Cc, never to the account's own addresses, from the address the message was sent to.
 func replyDraft(orig *mail.Message, acct mailAccount, all bool) *draft {
 	hl := func(k string) []*mail.Address {
-		as, _ := orig.Header.AddressList(k)
+		h := orig.Header.Get(k)
+		if h == "" {
+			return nil
+		}
+		as, _ := (&mail.AddressParser{WordDecoder: wordDecoder}).ParseList(h)
 		return as
 	}
 	d := &draft{From: &mail.Address{Name: acct.FullName}}
@@ -442,8 +463,7 @@ func replyDraft(orig *mail.Message, acct mailAccount, all bool) *draft {
 		add(&d.To, hl("To"))
 		add(&d.Cc, hl("Cc"))
 	}
-	dec := new(mime.WordDecoder)
-	d.Subject, _ = dec.DecodeHeader(orig.Header.Get("Subject"))
+	d.Subject = decodeHeader(orig.Header.Get("Subject"))
 	if !strings.HasPrefix(strings.ToLower(d.Subject), "re:") {
 		d.Subject = "Re: " + d.Subject
 	}
