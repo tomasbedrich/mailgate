@@ -105,8 +105,8 @@ func newServer(m *Mail, log *slog.Logger) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "reply_to_message",
 		Description: "Draft a reply in the message's thread, from the account that received it, with Mail's own quote " +
-			"of the original. Mail adds the account's signature below the text, so do not write a sign-off or signature. " +
-			"The draft is saved to Drafts and left open in Mail for the user to edit and send. Never sends.",
+			"of the original. A signature is added below the text, so do not write a sign-off or signature. " +
+			"The draft is saved to Drafts for the user to edit and send; the result says whether it is also open in Mail. Never sends.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false), OpenWorldHint: ptr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ReplyIn) (*mcp.CallToolResult, any, error) {
 		return result(log, "reply_to_message")(m.Reply(ctx, in))
@@ -114,8 +114,8 @@ func newServer(m *Mail, log *slog.Logger) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "compose_message",
-		Description: "Draft a new message. Mail adds the account's signature below the text, so do not write a sign-off " +
-			"or signature. The draft is saved to Drafts and left open in Mail for the user to edit and send. Never sends.",
+		Description: "Draft a new message. A signature is added below the text, so do not write a sign-off " +
+			"or signature. The draft is saved to Drafts for the user to edit and send; the result says whether it is also open in Mail. Never sends.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false), OpenWorldHint: ptr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ComposeIn) (*mcp.CallToolResult, any, error) {
 		return result(log, "compose_message")(m.Compose(ctx, in))
@@ -140,7 +140,7 @@ func main() {
 		log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 		idx := &Index{Path: home + "/Library/Application Support/mailgate/bodies.db", Root: home + "/Library/Mail", Log: log}
 		go idx.Run(ctx, 5*time.Minute)
-		srv := newServer(NewMail(idx.Root, idx.Path, log), log)
+		srv := newServer(NewMail(idx.Root, idx.Path, home+"/Library/Application Support/mailgate/config.json", log), log)
 		h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv },
 			&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, Logger: log})
 		// The SDK rejects non-localhost Host headers (DNS rebinding); this blocks browser cross-origin requests.

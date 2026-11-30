@@ -304,17 +304,18 @@ func splitURL(raw string) (host, path string) {
 }
 
 type Mail struct {
-	Root  string // ~/Library/Mail
-	Index string // body index database, see Index
-	OSA   func(ctx context.Context, script string, args ...string) (string, error)
-	Log   *slog.Logger
+	Root   string // ~/Library/Mail
+	Index  string // body index database, see Index
+	Config string // config.json with IMAP accounts and the signature, see draft.go
+	OSA    func(ctx context.Context, script string, args ...string) (string, error)
+	Log    *slog.Logger
 
 	mu       sync.Mutex
 	accounts map[string]string // account UUID -> name
 }
 
-func NewMail(root, index string, log *slog.Logger) *Mail {
-	return &Mail{Root: root, Index: index, OSA: osa, Log: log}
+func NewMail(root, index, config string, log *slog.Logger) *Mail {
+	return &Mail{Root: root, Index: index, Config: config, OSA: osa, Log: log}
 }
 
 func osa(ctx context.Context, script string, args ...string) (string, error) {
@@ -604,8 +605,13 @@ func (m *Mail) Reply(ctx context.Context, in ReplyIn) (string, error) {
 	}
 	titles, plain := draftArgs(in.HTML)
 	m.Log.Info("draft reply", "id", in.ID, "reply_all", in.ReplyAll, "rich", titles != "", "attachments", len(in.Attachments))
-	return m.OSA(ctx, replyScript, acct, box, strconv.FormatInt(in.ID, 10), in.HTML, strconv.FormatBool(in.ReplyAll),
+	out, why := m.imapReply(ctx, in, acct)
+	if out != "" {
+		return out, nil
+	}
+	out, err = m.OSA(ctx, replyScript, acct, box, strconv.FormatInt(in.ID, 10), in.HTML, strconv.FormatBool(in.ReplyAll),
 		titles, plain, strings.Join(in.Attachments, "\n"))
+	return withFallback(m.Log, out, why), err
 }
 
 func (m *Mail) Compose(ctx context.Context, in ComposeIn) (string, error) {
@@ -617,8 +623,24 @@ func (m *Mail) Compose(ctx context.Context, in ComposeIn) (string, error) {
 	}
 	titles, plain := draftArgs(in.HTML)
 	m.Log.Info("draft new message", "to", len(in.To), "cc", len(in.Cc), "bcc", len(in.Bcc), "rich", titles != "", "attachments", len(in.Attachments))
-	return m.OSA(ctx, composeScript, in.From, strings.Join(in.To, "\n"), strings.Join(in.Cc, "\n"), strings.Join(in.Bcc, "\n"),
+	out, why := m.imapCompose(ctx, in)
+	if out != "" {
+		return out, nil
+	}
+	out, err := m.OSA(ctx, composeScript, in.From, strings.Join(in.To, "\n"), strings.Join(in.Cc, "\n"), strings.Join(in.Bcc, "\n"),
 		in.Subject, in.HTML, titles, plain, strings.Join(in.Attachments, "\n"))
+	return withFallback(m.Log, out, why), err
+}
+
+func withFallback(log *slog.Logger, out, why string) string {
+	if why == "" {
+		return out
+	}
+	log.Warn("drafting through Mail's UI instead of IMAP", "reason", why)
+	if out == "" {
+		return out
+	}
+	return out + "; not saved via IMAP: " + why
 }
 
 // richTextTitles returns the "Make Rich Text" menu title in every language Mail is localized to.
