@@ -244,7 +244,7 @@ func (d *draft) build() ([]byte, error) {
 		text += "\n\n" + d.Signature
 	}
 	if d.Attribution != "" {
-		text += "\n\n\n" + d.Attribution + "\n" + quoteLines(d.QuoteText)
+		text += "\n\n\n" + quoteLines(d.Attribution+"\n\n"+d.QuoteText)
 	}
 	body := textPart("text/plain", text)
 	if d.Rich {
