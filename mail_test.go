@@ -23,7 +23,7 @@ func TestFold(t *testing.T) {
 }
 
 func TestScriptsCompile(t *testing.T) {
-	for name, s := range map[string]string{"accounts": listAccountsScript, "get": getMessageScript, "reply": replyScript, "compose": composeScript} {
+	for name, s := range map[string]string{"accounts": listAccountsScript, "get": getMessageScript, "reply": replyScript, "compose": composeScript, "accountInfo": accountInfoScript, "checkMail": checkMailScript} {
 		if out, err := exec.Command("/usr/bin/osacompile", "-o", filepath.Join(t.TempDir(), "s.scpt"), "-e", s).CombinedOutput(); err != nil {
 			t.Errorf("%s: %v %s", name, err, out)
 		}

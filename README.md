@@ -26,6 +26,13 @@ sandbox and serves MCP over HTTP on `127.0.0.1:8788`. The macOS privacy permissi
   has formatting (bold, italics, lists, links); then mailgate clicks Format > Make Rich Text first.
 - **New message** works the same way: Mail creates the draft with recipients and subject, mailgate
   focuses the body and pastes the text.
+- **IMAP drafts**: for accounts listed in the config (below), mailgate builds the draft itself and
+  stores it in the account's Drafts mailbox with IMAP APPEND, so Mail's window does not have to be
+  in front. A reply is addressed, threaded (`In-Reply-To`, `References`) and quoted like Mail's
+  own; the text is plain unless it has formatting; the configured signature goes below the text.
+  Mail then checks the account for new mail and the draft appears in Drafts, not in a window.
+  Accounts without a config entry or keychain password, and any IMAP failure, fall back to Mail's
+  UI as described above; the tool result says so.
 - **Attachments to send** are pasted after the text as file URLs (the clipboard again), the way a
   file pasted from Finder is attached.
 - **Reading attachments** parses the message's `.emlx` file; for messages Mail stores as
@@ -62,6 +69,31 @@ launchctl kickstart -k gui/$(id -u)/cz.tbedrich.mailgate
 
 The first search asks to let mailgate control Mail, the first reply to control System Events - allow both.
 
+## IMAP drafts
+
+`~/Library/Application Support/mailgate/config.json`, keys of `imap` are account names from
+`list_mailboxes`:
+
+```json
+{
+  "signature": "Jan Novák",
+  "imap": {
+    "iCloud": {"host": "imap.mail.me.com", "user": "jan.novak@icloud.com"},
+    "Gmail": {"host": "imap.gmail.com", "user": "jan.novak@gmail.com"}
+  }
+}
+```
+
+Create an app-specific password (Apple: account.apple.com > Sign-In and Security; Google:
+myaccount.google.com/apppasswords, needs 2-Step Verification) and store it in the login keychain:
+
+```sh
+security add-generic-password -s mailgate -a iCloud -w
+```
+
+The config is read on every draft, no restart needed. `compose_message` uses IMAP only when `from`
+is given and belongs to a configured account.
+
 ## Claude Code setup
 
 ```sh
@@ -91,6 +123,7 @@ Ask the agent:
 | `Mail database not readable` | Grant Full Disk Access to `/usr/local/bin/mailgate`, then `launchctl kickstart -k gui/$(id -u)/cz.tbedrich.mailgate` |
 | `Not authorized to send Apple events` | Privacy & Security > Automation > mailgate: enable Mail and System Events |
 | Reply window opens but stays empty | Grant Accessibility to `/usr/local/bin/mailgate` |
+| Result says `not saved via IMAP: ...` | The reason follows: missing keychain password, wrong host/user, or a Google Workspace that disallows app passwords |
 | New or renamed account missing | `launchctl kickstart -k gui/$(id -u)/cz.tbedrich.mailgate` (account names are cached) |
 | Body search finds nothing | The first indexing is still running - check `index updated` in the log |
 
