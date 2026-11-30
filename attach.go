@@ -99,9 +99,7 @@ func collectAttachments(h textproto.MIMEHeader, body io.Reader, part string, out
 	part = cmp.Or(part, "1")
 	disp, dparams, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
 	name := cmp.Or(dparams["filename"], params["name"])
-	if dec, err := new(mime.WordDecoder).DecodeHeader(name); err == nil {
-		name = dec
-	}
+	name = decodeHeader(name)
 	if name == "" && disp == "attachment" {
 		name = "part " + part
 	}
