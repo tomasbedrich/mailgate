@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -91,17 +92,22 @@ func appendDraft(ia *imapAccount, msg []byte) error {
 	boxes := make(chan *imap.MailboxInfo, 20)
 	done := make(chan error, 1)
 	go func() { done <- c.List("", "*", boxes) }()
-	drafts := ""
+	// iCloud does not mark its Drafts mailbox with the special-use attribute.
+	drafts, named := "", ""
 	for b := range boxes {
 		if drafts == "" && slices.Contains(b.Attributes, imap.DraftsAttr) {
 			drafts = b.Name
+		}
+		if strings.EqualFold(b.Name, "Drafts") {
+			named = b.Name
 		}
 	}
 	if err := <-done; err != nil {
 		return err
 	}
+	drafts = cmp.Or(drafts, named)
 	if drafts == "" {
-		return errors.New("no mailbox marked \\Drafts")
+		return errors.New("no mailbox marked \\Drafts or named Drafts")
 	}
 	return c.Append(drafts, []string{imap.DraftFlag, imap.SeenFlag}, time.Now(), bytes.NewBuffer(msg))
 }
