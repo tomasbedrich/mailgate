@@ -44,7 +44,7 @@ func TestReplyDraft(t *testing.T) {
 	d.Date, d.Signature, d.HTML = time.Now(), "Karel Dvořák", "<p>Ahoj,</p><p>díky<br>J.</p>"
 
 	plain, htm, ct := built(t, d)
-	if want := "Ahoj,\n\ndíky\nJ.\n\nKarel Dvořák\n\n\nOn 16. 11. 2026, at 08:34, Jan Novák <jan@x.cz> wrote:\n> Sídlo soudu"; plain != want || htm != "" || !strings.HasPrefix(ct, "text/plain") {
+	if want := "Ahoj,\n\ndíky\nJ.\n\nKarel Dvořák\n\n\n> On 16. 11. 2026, at 08:34, Jan Novák <jan@x.cz> wrote:\n> \n> Sídlo soudu"; plain != want || htm != "" || !strings.HasPrefix(ct, "text/plain") {
 		t.Errorf("plain draft: %q, html %q, %s", plain, htm, ct)
 	}
 
