@@ -158,6 +158,20 @@ on waitForWindow(subj)
   error "Draft window did not come to front, nothing was pasted."
 end waitForWindow
 
+-- Keystrokes go to the frontmost app. macOS may ignore activation from a background process,
+-- or the user may switch apps meanwhile, so Mail is brought forward again before each one.
+on bringMailFront(failure)
+  repeat 10 times
+    tell application "System Events"
+      if frontmost of process "Mail" then return
+      set frontmost of process "Mail" to true
+    end tell
+    tell application "Mail" to activate
+    delay 0.5
+  end repeat
+  error "Mail is not frontmost, " & failure
+end bringMailFront
+
 -- The text already signs off with the account signature's first line: drop Mail's copy.
 on dropDuplicateSignature(r, plainText)
   tell application "Mail"
@@ -183,6 +197,7 @@ on pasteAndSave(htmlText, richTitles, attachPaths)
   if richTitles is not "" then
     set richTitles to paragraphs of richTitles
     set richState to "; rich text: Shift-Cmd-T menu item not found"
+    my bringMailFront("nothing was pasted.")
     tell application "System Events" to tell process "Mail"
       repeat with mbi in menu bar items of menu bar 1
         try
@@ -215,10 +230,8 @@ on pasteAndSave(htmlText, richTitles, attachPaths)
   set pb to current application's NSPasteboard's generalPasteboard()
   pb's clearContents()
   pb's setString:htmlText forType:"public.html"
-  tell application "System Events"
-    if not (frontmost of process "Mail") then error "Mail is not frontmost, nothing was pasted."
-    keystroke "v" using command down
-  end tell
+  my bringMailFront("nothing was pasted.")
+  tell application "System Events" to keystroke "v" using command down
   delay 0.5
   set attachState to ""
   if attachPaths is not "" then
@@ -228,13 +241,12 @@ on pasteAndSave(htmlText, richTitles, attachPaths)
     end repeat
     pb's clearContents()
     pb's writeObjects:urls
-    tell application "System Events"
-      if not (frontmost of process "Mail") then error "Mail is not frontmost, attachments were not pasted."
-      keystroke "v" using command down
-    end tell
+    my bringMailFront("attachments were not pasted.")
+    tell application "System Events" to keystroke "v" using command down
     delay 1
     set attachState to "; " & (count of urls) & " attachment(s) pasted"
   end if
+  my bringMailFront("the text was pasted but the draft was not saved.")
   tell application "System Events" to keystroke "s" using command down
   return richState & attachState
 end pasteAndSave
