@@ -46,5 +46,5 @@ uninstall:
 	rm -f $(PLIST)
 	sudo rm -f $(BIN)
 	@echo "Manual cleanup:"
-	@echo "  - claude mcp remove --scope user apple-mail (once per Claude config dir)"
+	@echo "  - claude mcp remove --scope user mailgate (once per Claude config dir)"
 	@echo "  - remove mailgate from Privacy & Security > Full Disk Access, Accessibility and Automation"

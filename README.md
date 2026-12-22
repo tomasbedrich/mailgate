@@ -97,7 +97,7 @@ is given and belongs to a configured account.
 ## Claude Code setup
 
 ```sh
-CLAUDE_CONFIG_DIR=~/.claude claude mcp add --scope user --transport http apple-mail http://127.0.0.1:8788/
+CLAUDE_CONFIG_DIR=~/.claude claude mcp add --scope user --transport http mailgate http://127.0.0.1:8788/mcp
 ```
 
 Repeat with each other `CLAUDE_CONFIG_DIR` you use.
