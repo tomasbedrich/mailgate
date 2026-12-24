@@ -1,0 +1,41 @@
+name: Bug report
+description: Something does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Remove addresses, subjects and message texts from everything you paste, and never post a password.
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How do you run mailgate?
+      options:
+        - IMAP (mailgate stdio, Claude Desktop)
+        - Apple Mail (mailgate serve)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the tool that failed and its error text.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Output of `mailgate version`, the macOS version, and the agent you use.
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Mail provider
+      placeholder: Gmail, iCloud, Seznam, own server ...
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "`~/Library/Logs/mailgate.log` (Apple Mail) or `~/Library/Logs/Claude/mcp-server-mailgate.log` (Claude Desktop)."
+      render: text

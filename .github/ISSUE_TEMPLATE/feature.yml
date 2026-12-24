@@ -1,0 +1,13 @@
+name: Feature request
+description: Something mailgate should do
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Sending, moving, deleting and flagging mail are left out on purpose, see CONTRIBUTING.md.
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to do, and what stops you today?
+    validations:
+      required: true
