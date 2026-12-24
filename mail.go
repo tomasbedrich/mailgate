@@ -617,7 +617,9 @@ func (m *Mail) getFile(ctx context.Context, id int64, acct, box string, offset i
 			return "", errors.New("the body is not downloaded")
 		}
 		// Mail can show more, such as an encrypted message.
-		out, err := m.OSA(ctx, getMessageScript, acct, box, strconv.FormatInt(id, 10))
+		short, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		out, err := m.OSA(short, getMessageScript, acct, box, strconv.FormatInt(id, 10))
 		if err != nil {
 			m.Log.Warn("cannot ask Mail for the text", "id", id, "err", err)
 		}

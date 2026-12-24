@@ -284,8 +284,11 @@ func TestIMAPOddServer(t *testing.T) {
 		return ok
 	})
 	out, err := odd.Find(context.Background(), FindIn{Query: "kun"})
-	if err != nil || ids(out) != "x:1:1:INBOX" || !strings.Contains(out, "too hard") || !strings.Contains(out, "locked cannot be opened") {
+	if err != nil || ids(out) != "x:1:1:INBOX" || !strings.Contains(out, "too hard") || !strings.Contains(out, "locked of account x cannot be opened") {
 		t.Errorf("%s, %v", out, err)
+	}
+	if out, err := odd.Find(context.Background(), FindIn{UnreadOnly: true, Since: "2027-01-01"}); err != nil || !strings.Contains(out, "No messages found") || !strings.Contains(out, "locked of account x") {
+		t.Errorf("nothing found: %s, %v", out, err)
 	}
 	if _, err := odd.Find(context.Background(), FindIn{Mailbox: "locked"}); err == nil {
 		t.Error("locked mailbox: want error")

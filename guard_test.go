@@ -148,7 +148,9 @@ func TestHTMLToText(t *testing.T) {
 		{"<p>Body:</p><ul><li>jedna</li><li><p>dvě</p><ul><li>x</li></ul></li></ul>konec", "Body:\n\n- jedna\n- dvě\n\n- x\n\nkonec"},
 		{"<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>", "a b\nc"},
 		{"<pre>a\n  b</pre>", "a\n  b"},
-		{"<style><!-- @charset 'x'; .h{display:none} .z{font-size:0} --></style><p class=h>x</p><p class=z>y<span style='font-size:12px'>a</span></p>", "a"},
+		{"<style><!-- @charset 'x'; .h{display:none} --></style><p class=h>x</p>a", "a"},
+		{"<style>.r{font-size:0} .r p{font-size:14px}</style><div class=r><p>a</p></div>", "a"},
+		{"<style>.a{display:none} div.a{font-size:12px}</style><div class=a>x</div>a", "a"},
 		{"<style>.a{display:none} td.a{display:block}</style><table><tr><td class=a>a</td></tr></table>", "a"},
 		{`<p style="text-indent:-9999px">x</p><p style="opacity:0.01">y</p>a`, "a"},
 		{`<div style="white-space:pre-wrap">a` + "\n  b</div>", "a\n  b"},
@@ -212,6 +214,7 @@ func TestCleanQuote(t *testing.T) {
 		`</div></blockquote><p style="color:red">a</p>`:                                    `<p style="color: red">a</p>`,
 		`<center>a<img src="https://e/?x"><b>b</b></center>`:                               "a<b>b</b>",
 		`<p style="display:none">x</p><script>x</script><a href=/r>a`:                      "<a>a</a>",
+		`<p style="margin:0cm 0cm 0.0001pt;border:3px solid #1e9000">a</p>`:                `<p style="margin: 0cm 0cm 0.0001pt; border: 3px solid #1e9000">a</p>`,
 		`<p hidden>x</p><i style="font-size:0; color:#fff; background:rgb(1, 2, 3)">a</i>`: `<i style="color: #fff; background: rgb(1, 2, 3)">a</i>`,
 		`<td background="https://e" style="background:url(//e)">a`:                         "a",
 	} {
@@ -265,6 +268,7 @@ func TestReadBodyOddities(t *testing.T) {
 		"no semicolon":            {"Content-Type: text/html charset=utf-8\r\n\r\n<b>a</b>", "a"},
 		"the whole is a file":     {"Content-Type: text/plain; name=a.txt\r\n\r\na", "a"},
 		"long quoted line":        {"Content-Transfer-Encoding: quoted-printable\r\n\r\n" + strings.Repeat("a", 9000) + "\x0cb=C5=\r\n=99 =zz", strings.Repeat("a", 9000) + "\x0cbř =zz"},
+		"footer after base64":     {"Content-Transfer-Encoding: base64\r\n\r\na8WvxYg=\r\n____\r\nMailing list footer\r\n", "kůň"},
 		"joined base64":           {"Content-Transfer-Encoding: base64\r\n\r\nYQ== \r\nYmM=\r\nZGVm", "abcdef"},
 		"malformed parameters":    {"Content-Type: multipart/mixed; boundary=b; a b\r\n\r\n--b\r\nContent-Type: text/html; =\r\n\r\n<b>a</b>\r\n--b--\r\n", "a"},
 		"the last HTML wins":      {"Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\nx\r\n--b\r\nContent-Type: text/html\r\n\r\na\r\n--b--\r\n", "a"},
@@ -280,6 +284,12 @@ func TestReadBodyOddities(t *testing.T) {
 	}
 	if _, err := parseMessage([]byte("ignore this: \r\nbad line secret\r\n\r\n")); err == nil || strings.Contains(err.Error(), "secret") {
 		t.Errorf("the error quotes the message: %v", err)
+	}
+}
+
+func TestDecodeQuotedKeepsLineEnds(t *testing.T) {
+	if got := string(decodeQuoted([]byte("a;b \r\nc=\r\nd\ne"))); got != "a;b\r\ncd\ne" {
+		t.Errorf("got %q", got)
 	}
 }
 

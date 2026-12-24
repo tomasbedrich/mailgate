@@ -163,8 +163,8 @@ func (w *wizard) addAccount(cfg *config) (bool, error) {
 		}
 		for drafts == "" {
 			fmt.Fprintf(w.out, "The mailbox for drafts was not found. The account has: %s\n", strings.Join(boxes, ", "))
-			if drafts, err = w.ask("Which one is for drafts", ""); err != nil {
-				return false, err
+			if drafts, err = w.ask("Which one is for drafts (empty = skip this account)", ""); err != nil || drafts == "" {
+				return true, err
 			}
 			if !slices.Contains(boxes, drafts) {
 				drafts = ""

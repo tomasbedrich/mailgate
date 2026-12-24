@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -38,7 +37,7 @@ type htmlReader struct {
 	budget     int
 	last       string          // the last destination written
 	mismatched []string        // links whose text names another host than they open
-	sheet      map[string]look // class and id selectors of style sheets
+	hiding     map[string]bool // class and id selectors of style sheets: hidden or shown
 }
 
 // htmlToText returns the text of HTML, with links also the destination of each: text <https://...>.
@@ -48,7 +47,7 @@ func htmlToText(s string, links bool) (text string, mismatched []string) {
 		s = reBreaks.ReplaceAllString(reScript.ReplaceAllString(s, " "), "\n")
 		return strings.TrimSpace(html.UnescapeString(reTag.ReplaceAllString(s, " "))), nil
 	}
-	r := &htmlReader{links: links, budget: maxLinks, sheet: map[string]look{}}
+	r := &htmlReader{links: links, budget: maxLinks, hiding: map[string]bool{}}
 	r.styleSheets(doc)
 	r.walk(doc, false)
 	return strings.TrimSpace(r.b.String()), r.mismatched
@@ -342,7 +341,7 @@ func lookOf(style string) (l look) {
 		case "opacity":
 			l.hidden = l.hidden || reZero.MatchString(v) || reFaint.MatchString(v)
 		case "left", "text-indent":
-			l.hidden = l.hidden || reFarLeft.MatchString(v)
+			l.hidden = l.hidden || (reFarLeft.MatchString(v) && (d.prop != "left" || strings.Contains(style, "position")))
 		case "max-height", "height":
 			noHeight = noHeight || reZero.MatchString(v)
 		case "overflow", "overflow-x", "overflow-y":
@@ -372,7 +371,7 @@ func (r *htmlReader) styleOf(n *html.Node) look {
 			l.hidden = true
 		}
 	}
-	if len(r.sheet) > 0 {
+	if !l.shown && len(r.hiding) > 0 {
 		var names []string
 		for _, c := range strings.Fields(attr(n, "class")) {
 			names = append(names, "."+strings.ToLower(c))
@@ -381,18 +380,17 @@ func (r *htmlReader) styleOf(n *html.Node) look {
 			names = append(names, "#"+strings.ToLower(id))
 		}
 		for _, name := range names {
-			s, ok := r.sheet[n.Data+name]
+			hidden, ok := r.hiding[n.Data+name]
 			if !ok {
-				s = r.sheet[name]
+				hidden = r.hiding[name]
 			}
-			l.hidden = l.hidden || (s.hidden && !l.shown)
-			l.size = cmp.Or(l.size, s.size)
+			l.hidden = l.hidden || hidden
 		}
 	}
 	return l
 }
 
-// styleSheets notes what plain class and id selectors say. Rules inside @media are
+// styleSheets notes the plain class and id selectors that hide or show elements. Rules inside @media are
 // left out, they are mostly for phones.
 func (r *htmlReader) styleSheets(n *html.Node) {
 	if n.DataAtom == atom.Style {
@@ -412,11 +410,8 @@ func (r *htmlReader) styleSheets(n *html.Node) {
 				if depth == 0 && !strings.Contains(selector, "@") {
 					l := lookOf(css[start:i])
 					for _, sel := range strings.Split(selector, ",") {
-						if sel = strings.TrimSpace(sel); reSelector.MatchString(sel) && (l.hidden || l.shown || l.size != "") {
-							s := r.sheet[sel]
-							s.hidden = l.hidden || (s.hidden && !l.shown)
-							s.size = cmp.Or(l.size, s.size)
-							r.sheet[sel] = s
+						if sel = strings.TrimSpace(sel); reSelector.MatchString(sel) && (l.hidden || l.shown) {
+							r.hiding[sel] = l.hidden
 						}
 					}
 				}
@@ -439,8 +434,8 @@ var (
 	// Properties that cannot hide text: the user must see everything a draft sends.
 	draftStyles = regexp.MustCompile(`^(font-(weight|style|family)|text-(align|decoration)|vertical-align|list-style-type|white-space|(margin|padding|border)(-[a-z]+)*)$`)
 	quoteAttrs  = []string{"color", "bgcolor", "size", "dir"}
-	reSpacing   = regexp.MustCompile(`^(margin|padding|border)`)
-	reFar       = regexp.MustCompile(`(^|\s)-|\d{3}|\d{2}(\.\d+)?(r?em|v[wh])|\de\d`)
+	reSpacing   = regexp.MustCompile(`^(margin|padding)`)
+	reFar       = regexp.MustCompile(`(^|\s)-|(^|[^.\d])\d{3}|\d{2}(\.\d+)?(r?em|v[wh])|\de\d`)
 	reRGB       = regexp.MustCompile(`(?i)\brgba?\([\d\s.,%/]+\)`)
 	quoteStyles = regexp.MustCompile(`^(color|background|background-color|font-size|line-height|width)$`)
 )
@@ -550,7 +545,7 @@ func cleanAttrs(n *html.Node, strict bool) error {
 				allowed := draftStyles.MatchString(d.prop) || (!strict && quoteStyles.MatchString(d.prop))
 				// A large or negative margin moves text out of sight. Without the characters below a
 				// value cannot name a URL, also not in an escape.
-				far := reSpacing.MatchString(d.prop) && reFar.MatchString(reRGB.ReplaceAllString(d.value, ""))
+				far := reSpacing.MatchString(d.prop) && reFar.MatchString(d.value)
 				tiny := d.prop == "font-size" && reZero.MatchString(strings.ToLower(d.value))
 				if allowed && !far && !tiny && !strings.ContainsAny(reRGB.ReplaceAllString(d.value, ""), `(\@/<>`) {
 					ds = append(ds, d.prop+": "+d.value)

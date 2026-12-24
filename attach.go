@@ -57,7 +57,7 @@ func emlxAttachments(path string) ([]attachment, error) {
 		}
 		if f := storedFile(filepath.Join(dir, a.Part), a.Name); f != "" {
 			out[i].Data, _ = os.ReadFile(f)
-		} else if f := storedFile(dir, a.Name); f != "" {
+		} else if f := storedFile(dir, a.Name); filepath.Base(f) == a.Name {
 			out[i].Data, _ = os.ReadFile(f)
 		}
 	}
@@ -99,7 +99,7 @@ func collectAttachments(h textproto.MIMEHeader, body io.Reader, part string, out
 	if depth > maxDepth {
 		return
 	}
-	mt, params := mediaType(h, "text/plain")
+	mt, params := mediaType(h, "")
 	if strings.HasPrefix(mt, "multipart/") {
 		mr := multipart.NewReader(body, params["boundary"])
 		for i := 1; i <= maxParts; i++ {
@@ -117,6 +117,12 @@ func collectAttachments(h textproto.MIMEHeader, body io.Reader, part string, out
 	}
 	part = cmp.Or(part, "1")
 	disp, name := disposition(h, params)
+	if mt == "" { // undeclared
+		mt = "text/plain"
+		if name != "" || disp == "attachment" {
+			mt = "application/octet-stream"
+		}
+	}
 	if name == "" {
 		inline := mt == "text/plain" || mt == "text/html" || (strings.HasPrefix(mt, "image/") && h.Get("Content-Id") != "")
 		switch _, sub, _ := strings.Cut(mt, "/"); {

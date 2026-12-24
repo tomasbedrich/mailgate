@@ -401,6 +401,7 @@ func (s *IMAP) Find(ctx context.Context, in FindIn) (string, error) {
 	limit, offset := in.page()
 	var mu sync.Mutex
 	var rows []row
+	var notes []string
 	opened := false
 	collect := func(crit *imap.SearchCriteria, n int, keep func(*imap.Envelope) bool) []string {
 		return s.each(cfg.IMAP, func(name string, ia imapAccount) error {
@@ -412,9 +413,10 @@ func (s *IMAP) Find(ctx context.Context, in FindIn) (string, error) {
 				mu.Lock()
 				opened = opened || len(boxes) > 0
 				mu.Unlock()
-				found, err := s.search(c, name, boxes, search{crit, in, n, keep})
+				found, skipped, err := s.search(c, name, boxes, search{crit, in, n, keep})
 				mu.Lock()
 				rows = append(rows, found...)
+				notes = append(notes, skipped...)
 				mu.Unlock()
 				return err
 			})
@@ -427,7 +429,6 @@ func (s *IMAP) Find(ctx context.Context, in FindIn) (string, error) {
 		}
 		return "", errors.New(strings.Join(failed, "\n"))
 	}
-	var notes []string
 	last := failed
 	if len(rows) == 0 && in.Query+in.From+in.To+in.Subject != "" {
 		last = collect(in.criteria(false), scanNewest, in.matches)
@@ -443,6 +444,8 @@ func (s *IMAP) Find(ctx context.Context, in FindIn) (string, error) {
 		return "", errors.New(strings.Join(failed, "\n"))
 	}
 	newest(rows)
+	slices.Sort(notes)
+	notes = slices.Compact(notes)
 	rows = rows[min(offset, len(rows)):]
 	return strings.Join(slices.Concat([]string{listing(rows, limit, offset)}, notes, failed), "\n"), nil
 }
@@ -474,18 +477,17 @@ type search struct {
 	keep func(*imap.Envelope) bool
 }
 
-// search returns the newest matching messages of each mailbox, with an error also those it found.
-func (s *IMAP) search(c *client.Client, acct string, boxes []string, q search) ([]row, error) {
+// search returns the newest matching messages of each mailbox, with an error also those it found,
+// and a line for each mailbox that cannot be opened.
+func (s *IMAP) search(c *client.Client, acct string, boxes []string, q search) (out []row, skipped []string, err error) {
 	since, before, _ := q.in.days()
-	var out []row
-	var skipped error
 	for _, box := range boxes {
 		st, err := c.Select(box, true)
 		if err != nil {
 			if closed(c) {
-				return out, err
+				return out, skipped, err
 			}
-			skipped = errors.Join(skipped, fmt.Errorf("mailbox %s cannot be opened: %w", box, err))
+			skipped = append(skipped, fmt.Sprintf("Mailbox %s of account %s cannot be opened: %s", box, acct, oneLine(err.Error())))
 			continue
 		}
 		if st.Messages == 0 {
@@ -493,7 +495,7 @@ func (s *IMAP) search(c *client.Client, acct string, boxes []string, q search) (
 		}
 		uids, err := wait(c, func() ([]uint32, error) { return c.UidSearch(q.crit) })
 		if err != nil {
-			return out, fmt.Errorf("search in %s: %w", box, err)
+			return out, skipped, fmt.Errorf("search in %s: %w", box, err)
 		}
 		slices.Sort(uids)
 		uids = uids[max(0, len(uids)-max(dateWindow, q.n)):]
@@ -507,7 +509,7 @@ func (s *IMAP) search(c *client.Client, acct string, boxes []string, q search) (
 			return nil
 		})
 		if err != nil {
-			return out, err
+			return out, skipped, err
 		}
 		uids = slices.SortedFunc(maps.Keys(dates), func(a, b uint32) int { return cmp.Or(dates[b].Compare(dates[a]), cmp.Compare(b, a)) })
 		err = fetchIMAP(c, uids[:min(len(uids), q.n)], []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope, imap.FetchFlags}, func(m *imap.Message) error {
@@ -518,10 +520,13 @@ func (s *IMAP) search(c *client.Client, acct string, boxes []string, q search) (
 			return nil
 		})
 		if err != nil {
-			return out, err
+			return out, skipped, err
 		}
 	}
-	return out, skipped
+	if len(boxes) > 0 && len(skipped) == len(boxes) {
+		return nil, nil, errors.New(strings.Join(skipped, "; "))
+	}
+	return out, skipped, nil
 }
 
 func fetchIMAP(c *client.Client, uids []uint32, items []imap.FetchItem, f func(*imap.Message) error) error {
@@ -669,7 +674,7 @@ func (s *IMAP) thread(c *client.Client, k imapMessage, raw []byte) ([]row, error
 	first.Header = textproto.MIMEHeader{"Message-Id": {refs[0]}}
 	reply.Header = textproto.MIMEHeader{"References": {refs[0]}}
 	crit.Or = [][2]*imap.SearchCriteria{{first, reply}}
-	rows, err := s.search(c, k.acct, in, search{crit: crit, n: maxThread})
+	rows, _, err := s.search(c, k.acct, in, search{crit: crit, n: maxThread})
 	newest(rows)
 	return rows[:min(len(rows), maxThread)], err
 }

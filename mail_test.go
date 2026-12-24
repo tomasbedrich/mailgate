@@ -238,6 +238,11 @@ func TestEmlxAttachments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeEmlx(t, p, strings.Replace(attachMessage, "--b--", "--b\r\nContent-Type: application/pgp-signature\r\n\r\n\r\n--b\r\nContent-Disposition: attachment; filename=a.zip\r\n\r\nPK\r\n--b--", 1))
+	more, _ := emlxAttachments(p)
+	if len(more) != 4 || len(more[2].Data) > 2 || more[3].Type != "application/octet-stream" {
+		t.Errorf("unnamed and undeclared parts: %+v", more)
+	}
 	got := attachmentList(as)
 	want := "Attachments (read with get_attachment):\n1. příloha.csv (text/csv, 1 KB)\n2. smlouva.pdf (application/pdf, 1 KB)"
 	if got != want || string(as[1].Data) != "%PDF" || as[1].Part != "3" {

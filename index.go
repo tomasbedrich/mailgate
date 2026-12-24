@@ -202,6 +202,8 @@ func decodeQuoted(b []byte) []byte {
 		end := []byte("\n")
 		if len(line) == 0 || line[len(line)-1] != '\n' {
 			text, end = line, nil
+		} else if bytes.HasSuffix(line, []byte("\r\n")) {
+			end = []byte("\r\n")
 		}
 		if t, soft := bytes.CutSuffix(text, []byte("=")); soft {
 			text, end = t, nil
@@ -230,14 +232,20 @@ var base64Values = func() (t [256]int8) {
 	return t
 }()
 
-// decodeBase64 skips foreign characters and goes on after padding, which some senders have in the middle.
+var reBase64Line = regexp.MustCompile(`^[=\s]*([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{2}[A-Za-z0-9+/=]=)\s*(\n|$)`)
+
+// decodeBase64 skips foreign characters. It goes on after padding when more base64 follows, as
+// some senders join encoded pieces, and not when a mailing list added a plain footer.
 func decodeBase64(b []byte) []byte {
 	out := make([]byte, 0, len(b)/4*3)
 	var acc uint32
 	bits := 0
-	for _, c := range b {
-		if c == '=' {
+	for i, c := range b {
+		if c == '=' && bits > 0 {
 			acc, bits = 0, 0
+			if !reBase64Line.Match(b[i:]) {
+				break
+			}
 		}
 		v := base64Values[c]
 		if v < 0 {
