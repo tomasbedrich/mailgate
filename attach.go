@@ -29,12 +29,14 @@ type attachment struct {
 // emlxAttachments lists the attachments of an .emlx file. In a .partial.emlx the attachment parts
 // are empty and Mail keeps each file in Attachments/<id>/<MIME part number>/ next to Messages/.
 func emlxAttachments(path string) ([]attachment, error) {
-	msg, err := readEmlx(path)
+	raw, err := readEmlx(path)
 	if err != nil {
 		return nil, err
 	}
-	var out []attachment
-	collectAttachments(textproto.MIMEHeader(msg.Header), msg.Body, "", &out, 0)
+	out, err := attachmentsOf(raw)
+	if err != nil {
+		return nil, err
+	}
 	id, partial := strings.CutSuffix(filepath.Base(path), ".partial.emlx")
 	if !partial {
 		return out, nil
@@ -50,6 +52,16 @@ func emlxAttachments(path string) ([]attachment, error) {
 			out[i].Data, _ = os.ReadFile(f)
 		}
 	}
+	return out, nil
+}
+
+func attachmentsOf(raw []byte) ([]attachment, error) {
+	msg, err := parseMessage(raw)
+	if err != nil {
+		return nil, err
+	}
+	var out []attachment
+	collectAttachments(textproto.MIMEHeader(msg.Header), msg.Body, "", &out, 0)
 	return out, nil
 }
 
@@ -100,14 +112,22 @@ func collectAttachments(h textproto.MIMEHeader, body io.Reader, part string, out
 	disp, dparams, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
 	name := cmp.Or(dparams["filename"], params["name"])
 	name = decodeHeader(name)
+	if name == "" && mt == "message/rfc822" {
+		name = "message.eml"
+	}
 	if name == "" && disp == "attachment" {
 		name = "part " + part
 	}
 	if name == "" {
 		return
 	}
-	data, _ := io.ReadAll(io.LimitReader(decodeTransfer(h, body), maxAttachment))
+	data, _ := io.ReadAll(io.LimitReader(decodeTransfer(h, body), maxAttachment+1))
 	*out = append(*out, attachment{Name: filepath.Base(name), Type: mt, Part: part, Data: data})
+	if mt == "message/rfc822" {
+		if msg, err := parseMessage(data); err == nil {
+			collectAttachments(textproto.MIMEHeader(msg.Header), msg.Body, part, out, depth+1)
+		}
+	}
 }
 
 // emlxPath finds the message file under its account's directory.
@@ -136,14 +156,6 @@ func (m *Mail) emlxPath(ctx context.Context, id int64) (string, error) {
 	return "", fmt.Errorf("message %d is not downloaded, open it in Mail first", id)
 }
 
-func (m *Mail) attachments(ctx context.Context, id int64) ([]attachment, error) {
-	p, err := m.emlxPath(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return emlxAttachments(p)
-}
-
 func attachmentList(as []attachment) string {
 	if len(as) == 0 {
 		return ""
@@ -154,25 +166,30 @@ func attachmentList(as []attachment) string {
 		if len(a.Data) > 0 {
 			size = fmt.Sprintf("%d KB", (len(a.Data)+1023)/1024)
 		}
-		lines = append(lines, fmt.Sprintf("%d. %s (%s, %s)", i+1, a.Name, a.Type, size))
+		if why := runnable(a.Name, a.Data); why != "" {
+			size += ", blocked: " + why
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s (%s, %s)", i+1, oneLine(a.Name), oneLine(a.Type), size))
 	}
 	return strings.Join(lines, "\n")
 }
 
-// Attachment returns attachment n (1-based) unchanged, as an embedded resource with its MIME type.
-func (m *Mail) Attachment(ctx context.Context, id int64, n int) (*mcp.EmbeddedResource, error) {
-	as, err := m.attachments(ctx, id)
-	if err != nil {
-		return nil, err
-	}
+// pickAttachment returns attachment n (1-based) unchanged, as an embedded resource with its MIME type.
+func pickAttachment(as []attachment, id string, n int) (*mcp.EmbeddedResource, error) {
 	if n < 1 || n > len(as) {
-		return nil, fmt.Errorf("message %d has %d attachments, see get_message", id, len(as))
+		return nil, fmt.Errorf("message %s has %d attachments, see get_message", id, len(as))
 	}
 	a := as[n-1]
-	if len(a.Data) == 0 {
-		return nil, fmt.Errorf("%s is not downloaded, open the message in Mail first", a.Name)
+	name := strings.NewReplacer("/", "_", `\`, "_", ":", "_").Replace(oneLine(a.Name))
+	if why := runnable(name, a.Data); why != "" {
+		return nil, fmt.Errorf("attachment %d is blocked: %s", n, why)
 	}
-	m.Log.Info("read attachment", "id", id, "n", n, "type", a.Type, "bytes", len(a.Data))
-	u := &url.URL{Scheme: "mailgate", Host: "attachment", Path: fmt.Sprintf("/%d/%d/%s", id, n, a.Name)}
-	return &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: u.String(), MIMEType: a.Type, Blob: a.Data}}, nil
+	if len(a.Data) == 0 {
+		return nil, fmt.Errorf("attachment %d is empty or not downloaded, open the message in Mail first", n)
+	}
+	if len(a.Data) > maxAttachment {
+		return nil, fmt.Errorf("attachment %d is larger than %d MB", n, maxAttachment>>20)
+	}
+	u := &url.URL{Scheme: "mailgate", Host: "attachment", Path: fmt.Sprintf("/%s/%d/%s", id, n, name)}
+	return &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: u.String(), MIMEType: realType(a.Type, a.Data), Blob: a.Data}}, nil
 }

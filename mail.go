@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net/textproto"
 	"net/url"
 	"os"
 	"os/exec"
@@ -22,6 +23,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/text/unicode/norm"
 	"modernc.org/sqlite"
 )
@@ -258,9 +260,11 @@ const searchSQL = `SELECT m.ROWID, m.date_received, a.comment, a.address, s.subj
 FROM messages m JOIN subjects s ON s.ROWID = m.subject JOIN addresses a ON a.ROWID = m.sender
 JOIN mailboxes mb ON mb.ROWID = m.mailbox WHERE m.deleted = 0`
 
+const recipientSQL = `EXISTS (SELECT 1 FROM recipients r JOIN addresses ra ON ra.ROWID = r.address
+WHERE r.message = m.ROWID AND (fold(ra.address) LIKE ? ESCAPE '\' OR fold(ra.comment) LIKE ? ESCAPE '\'))`
+
 const wordSQL = `(fold(s.subject) LIKE ? ESCAPE '\' OR fold(a.address) LIKE ? ESCAPE '\' OR fold(a.comment) LIKE ? ESCAPE '\'
-OR EXISTS (SELECT 1 FROM recipients r JOIN addresses ra ON ra.ROWID = r.address
-WHERE r.message = m.ROWID AND (fold(ra.address) LIKE ? ESCAPE '\' OR fold(ra.comment) LIKE ? ESCAPE '\')))`
+OR ` + recipientSQL + ")"
 
 func init() {
 	sqlite.MustRegisterDeterministicScalarFunction("fold", 1, func(_ *sqlite.FunctionContext, a []driver.Value) (driver.Value, error) {
@@ -393,7 +397,11 @@ func (m *Mail) ListMailboxes(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer db.Close()
-	rows, err := db.QueryContext(ctx, "SELECT url FROM mailboxes ORDER BY url")
+	// A Gmail message is in All Mail and has its other mailboxes as labels.
+	rows, err := db.QueryContext(ctx, `SELECT mb.url, count(c.id), coalesce(sum(c.read = 0), 0) FROM mailboxes mb
+LEFT JOIN (SELECT ROWID AS id, mailbox AS box, read FROM messages WHERE deleted = 0
+UNION SELECT m.ROWID, l.mailbox_id, m.read FROM labels l JOIN messages m ON m.ROWID = l.message_id WHERE m.deleted = 0) c
+ON c.box = mb.ROWID GROUP BY mb.ROWID ORDER BY mb.url`)
 	if err != nil {
 		return "", err
 	}
@@ -401,21 +409,14 @@ func (m *Mail) ListMailboxes(ctx context.Context) (string, error) {
 	var out []string
 	for rows.Next() {
 		var u string
-		if err := rows.Scan(&u); err != nil {
+		var total, unread int64
+		if err := rows.Scan(&u, &total, &unread); err != nil {
 			return "", err
 		}
 		h, p := splitURL(u)
-		out = append(out, accts[h]+"\t"+p)
+		out = append(out, fmt.Sprintf("%s\t%s\t%d\t%d", accts[h], p, total, unread))
 	}
 	return strings.Join(out, "\n"), rows.Err()
-}
-
-type FindIn struct {
-	Query      string `json:"query,omitempty" jsonschema:"words to search for, all must match (subject, sender, recipients or body); case and diacritics are ignored; empty = all messages"`
-	Account    string `json:"account,omitempty" jsonschema:"account name from list_mailboxes; empty = all accounts"`
-	Mailbox    string `json:"mailbox,omitempty" jsonschema:"text the mailbox path or Gmail label must contain, e.g. INBOX or Odeslan; empty = all mailboxes"`
-	UnreadOnly bool   `json:"unread_only,omitempty" jsonschema:"only unread messages"`
-	Limit      int    `json:"limit,omitempty" jsonschema:"maximum number of messages (default 20, max 200)"`
 }
 
 func (m *Mail) Find(ctx context.Context, in FindIn) (string, error) {
@@ -437,13 +438,34 @@ func (m *Mail) Find(ctx context.Context, in FindIn) (string, error) {
 		}
 		q = append(q, "AND box_host(mb.url) IN ("+strings.Join(ids, ",")+")")
 	}
-	if in.Mailbox != "" {
-		q = append(q, `AND (fold(box_path(mb.url)) LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM labels l
-JOIN mailboxes lb ON lb.ROWID = l.mailbox_id WHERE l.message_id = m.ROWID AND fold(box_path(lb.url)) LIKE ? ESCAPE '\'))`)
-		args = append(args, likePattern(fold(in.Mailbox)), likePattern(fold(in.Mailbox)))
+	contains := func(cond, text string) {
+		if text != "" {
+			q = append(q, "AND "+cond)
+			for range strings.Count(cond, "?") {
+				args = append(args, likePattern(fold(text)))
+			}
+		}
+	}
+	contains(`(fold(box_path(mb.url)) LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM labels l
+JOIN mailboxes lb ON lb.ROWID = l.mailbox_id WHERE l.message_id = m.ROWID AND fold(box_path(lb.url)) LIKE ? ESCAPE '\'))`, in.Mailbox)
+	contains(`(fold(a.address) LIKE ? ESCAPE '\' OR fold(a.comment) LIKE ? ESCAPE '\')`, in.From)
+	contains(recipientSQL, in.To)
+	contains(`fold(s.subject) LIKE ? ESCAPE '\'`, in.Subject)
+	since, before, err := in.days()
+	if err != nil {
+		return "", err
+	}
+	if !since.IsZero() {
+		q, args = append(q, "AND m.date_received >= ?"), append(args, since.Unix())
+	}
+	if !before.IsZero() {
+		q, args = append(q, "AND m.date_received < ?"), append(args, before.Unix())
 	}
 	if in.UnreadOnly {
 		q = append(q, "AND m.read = 0")
+	}
+	if in.FlaggedOnly {
+		q = append(q, "AND m.flagged = 1")
 	}
 	db, hasIndex, err := m.db(ctx, true)
 	if err != nil {
@@ -465,26 +487,29 @@ JOIN mailboxes lb ON lb.ROWID = l.mailbox_id WHERE l.message_id = m.ROWID AND fo
 		}
 		q = append(q, "AND ("+match+")")
 	}
-	limit := in.Limit
-	if limit <= 0 {
-		limit = 20
-	}
-	q = append(q, "ORDER BY m.date_received DESC LIMIT ?")
-	args = append(args, min(limit, 200))
-
-	rows, err := db.QueryContext(ctx, strings.Join(q, "\n"), args...)
+	limit, offset := in.page()
+	q = append(q, "ORDER BY m.date_received DESC, m.ROWID DESC LIMIT ? OFFSET ?")
+	found, err := queryRows(ctx, db, accts, strings.Join(q, "\n"), append(args, limit+1, offset)...)
 	if err != nil {
 		return "", err
 	}
+	return listing(found, limit, offset), nil
+}
+
+// queryRows runs a query that starts with searchSQL.
+func queryRows(ctx context.Context, db *sql.DB, accts map[string]string, query string, args ...any) ([]row, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
-	clean := strings.NewReplacer("\t", " ", "\n", " ", "\r", " ")
-	var out []string
+	var out []row
 	for rows.Next() {
 		var id, date, read int64
 		var name, addr, subject, labels sql.NullString
 		var box string
 		if err := rows.Scan(&id, &date, &name, &addr, &subject, &box, &read, &labels); err != nil {
-			return "", err
+			return nil, err
 		}
 		from := addr.String
 		if name.String != "" {
@@ -499,22 +524,24 @@ JOIN mailboxes lb ON lb.ROWID = l.mailbox_id WHERE l.message_id = m.ROWID AND fo
 			}
 			p = strings.Join(ls, ", ")
 		}
-		state := "unread"
-		if read != 0 {
-			state = "read"
-		}
-		out = append(out, strings.Join([]string{
-			strconv.FormatInt(id, 10), time.Unix(date, 0).Format("2006-01-02 15:04"),
-			clean.Replace(from), clean.Replace(subject.String), accts[h], p, state,
-		}, "\t"))
+		out = append(out, row{strconv.FormatInt(id, 10), time.Unix(date, 0), from, subject.String, accts[h], p, read != 0})
 	}
-	if err := rows.Err(); err != nil {
-		return "", err
+	return out, rows.Err()
+}
+
+// thread returns the newest messages of the conversation Mail put a message in.
+func (m *Mail) thread(ctx context.Context, id int64) ([]row, error) {
+	accts, err := m.accountNames(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if len(out) == 0 {
-		return "No messages found.", nil
+	db, _, err := m.db(ctx, false)
+	if err != nil {
+		return nil, err
 	}
-	return strings.Join(out, "\n"), nil
+	defer db.Close()
+	return queryRows(ctx, db, accts, searchSQL+` AND m.conversation_id > 0
+AND m.conversation_id = (SELECT conversation_id FROM messages WHERE ROWID = ?) ORDER BY m.date_received DESC LIMIT ?`, id, maxThread)
 }
 
 func (m *Mail) mailboxURL(ctx context.Context, id int64) (string, error) {
@@ -545,27 +572,86 @@ func (m *Mail) locate(ctx context.Context, id int64) (string, string, error) {
 	return accts[h], p, nil
 }
 
-func (m *Mail) Get(ctx context.Context, id int64) (string, error) {
+func messageID(s string) (int64, error) {
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%q is not a message id from find_messages", s)
+	}
+	return id, nil
+}
+
+func (m *Mail) Get(ctx context.Context, in GetIn) (string, error) {
+	id, err := messageID(in.ID)
+	if err != nil {
+		return "", err
+	}
 	acct, box, err := m.locate(ctx, id)
 	if err != nil {
 		return "", err
 	}
-	out, err := m.OSA(ctx, getMessageScript, acct, box, strconv.FormatInt(id, 10))
+	out, err := m.getFile(ctx, id, acct, in.Offset)
+	if err == nil {
+		return out, nil
+	}
+	m.Log.Info("reading the message from Mail instead of its file", "id", id, "reason", err)
+	out, err = m.OSA(ctx, getMessageScript, acct, box, in.ID)
 	if err != nil {
 		return "", err
 	}
-	if len(out) > 200000 {
-		out = out[:200000] + "\n[truncated]"
+	warning := ""
+	if w := suspicions(out); len(w) > 0 {
+		warning = "WARNING, this message looks suspicious: " + strings.Join(w, "; ") + ".\n"
 	}
-	as, err := m.attachments(ctx, id)
+	return warning + "The message file is not available, so attachments, link destinations and the sender check are missing.\n" +
+		fencePage("", sanitize(out), in.Offset), nil
+}
+
+// getFile renders a message from its .emlx file.
+func (m *Mail) getFile(ctx context.Context, id int64, acct string, offset int) (string, error) {
+	p, err := m.emlxPath(ctx, id)
 	if err != nil {
-		m.Log.Warn("cannot list attachments", "id", id, "err", err)
-		return out + "\n\n[attachments not listed: " + err.Error() + "]", nil
+		return "", err
 	}
-	if l := attachmentList(as); l != "" {
-		out += "\n\n" + l
+	raw, err := readEmlx(p)
+	if err != nil {
+		return "", err
 	}
-	return out, nil
+	v := messageView{Raw: raw, Offset: offset}
+	msg, err := parseMessage(raw)
+	if err != nil {
+		return "", err
+	}
+	if body, _, _ := readBody(textproto.MIMEHeader(msg.Header), msg.Body, 0); strings.HasSuffix(p, ".partial.emlx") && sanitize(body) == "" {
+		return "", errors.New("the body is not downloaded")
+	}
+	if v.Attachments, err = emlxAttachments(p); err != nil {
+		return "", err
+	}
+	if v.Thread, err = m.thread(ctx, id); err != nil {
+		m.Log.Warn("cannot list the conversation", "id", id, "err", err)
+	}
+	cfg, err := loadConfig(m.Config)
+	if err != nil {
+		m.Log.Warn("cannot read the config", "err", err)
+	}
+	v.AuthServer = cfg.IMAP[acct].authServer()
+	return v.render()
+}
+
+func (m *Mail) Attachment(ctx context.Context, in AttachmentIn) (*mcp.EmbeddedResource, error) {
+	id, err := messageID(in.ID)
+	if err != nil {
+		return nil, err
+	}
+	p, err := m.emlxPath(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	as, err := emlxAttachments(p)
+	if err != nil {
+		return nil, err
+	}
+	return pickAttachment(as, in.ID, in.N)
 }
 
 var reFormatting = regexp.MustCompile(`(?i)<(b|strong|i|em|u|s|ul|ol|li|a|h[1-6]|blockquote|table|font|span\s[^>]*style)\b`)
@@ -595,30 +681,54 @@ func checkFiles(paths []string) error {
 	return nil
 }
 
+// check validates a draft and cleans its HTML.
+func (in *ReplyIn) check() (err error) {
+	if err = checkFiles(in.Attachments); err != nil {
+		return err
+	}
+	in.HTML, err = cleanDraft(in.HTML)
+	return err
+}
+
+func (in *ComposeIn) check() (err error) {
+	if len(in.To) == 0 || strings.TrimSpace(in.Subject) == "" {
+		return errors.New("to and subject are required")
+	}
+	if err = checkAddrs(in.To, in.Cc, in.Bcc); err != nil {
+		return err
+	}
+	if err = checkFiles(in.Attachments); err != nil {
+		return err
+	}
+	in.HTML, err = cleanDraft(in.HTML)
+	return err
+}
+
 func (m *Mail) Reply(ctx context.Context, in ReplyIn) (string, error) {
-	if err := checkFiles(in.Attachments); err != nil {
+	if err := in.check(); err != nil {
 		return "", err
 	}
-	acct, box, err := m.locate(ctx, in.ID)
+	id, err := messageID(in.ID)
+	if err != nil {
+		return "", err
+	}
+	acct, box, err := m.locate(ctx, id)
 	if err != nil {
 		return "", err
 	}
 	titles, plain := draftArgs(in.HTML)
 	m.Log.Info("draft reply", "id", in.ID, "reply_all", in.ReplyAll, "rich", titles != "", "attachments", len(in.Attachments))
-	out, why := m.imapReply(ctx, in, acct)
+	out, why := m.imapReply(ctx, in, id, acct)
 	if out != "" {
 		return out, nil
 	}
-	out, err = m.OSA(ctx, replyScript, acct, box, strconv.FormatInt(in.ID, 10), in.HTML, strconv.FormatBool(in.ReplyAll),
+	out, err = m.OSA(ctx, replyScript, acct, box, in.ID, in.HTML, strconv.FormatBool(in.ReplyAll),
 		titles, plain, strings.Join(in.Attachments, "\n"))
 	return withFallback(m.Log, out, why), err
 }
 
 func (m *Mail) Compose(ctx context.Context, in ComposeIn) (string, error) {
-	if len(in.To) == 0 || strings.TrimSpace(in.Subject) == "" {
-		return "", errors.New("to and subject are required")
-	}
-	if err := checkFiles(in.Attachments); err != nil {
+	if err := in.check(); err != nil {
 		return "", err
 	}
 	titles, plain := draftArgs(in.HTML)

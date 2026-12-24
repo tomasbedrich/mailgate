@@ -43,7 +43,7 @@ func fakeMail(t *testing.T) *Mail {
 	}
 	defer db.Close()
 	_, err = db.Exec(`
-CREATE TABLE messages(ROWID INTEGER PRIMARY KEY, subject, sender, mailbox, date_received, read, deleted);
+CREATE TABLE messages(ROWID INTEGER PRIMARY KEY, subject, sender, mailbox, date_received, read, deleted, flagged, conversation_id);
 CREATE TABLE subjects(ROWID INTEGER PRIMARY KEY, subject);
 CREATE TABLE addresses(ROWID INTEGER PRIMARY KEY, address, comment);
 CREATE TABLE mailboxes(ROWID INTEGER PRIMARY KEY, url);
@@ -52,7 +52,7 @@ CREATE TABLE labels(message_id, mailbox_id);
 INSERT INTO subjects VALUES (1, 'Schůze rodičů'), (2, 'Faktura 100% hotovo'), (3, 'Smazaná');
 INSERT INTO addresses VALUES (1, 'ucitel@pg.cz', 'Jan Učitel'), (2, 'shop@x.cz', NULL), (3, 'me@x.cz', 'Tomáš');
 INSERT INTO mailboxes VALUES (1, 'imap://AAA/INBOX'), (2, 'imap://BBB/%5BGmail%5D/All%20Mail'), (3, 'imap://BBB/INBOX'), (4, 'imap://BBB/%5BGmail%5D/D%C5%AFle%C5%BEit%C3%A9');
-INSERT INTO messages VALUES (10, 1, 1, 1, 1764000000, 0, 0), (11, 2, 2, 2, 1764100000, 1, 0), (12, 3, 2, 2, 1764200000, 1, 1);
+INSERT INTO messages VALUES (10, 1, 1, 1, 1764000000, 0, 0, 0, 7), (11, 2, 2, 2, 1764100000, 1, 0, 1, 7), (12, 3, 2, 2, 1764200000, 1, 1, 0, 7);
 INSERT INTO recipients VALUES (1, 11, 3, 0);
 INSERT INTO labels VALUES (11, 3), (11, 4);`)
 	if err != nil {
@@ -81,13 +81,11 @@ INSERT INTO labels VALUES (11, 3), (11, 4);`)
 }
 
 func ids(out string) string {
-	if out == "No messages found." {
-		return ""
-	}
 	var r []string
 	for _, line := range strings.Split(out, "\n") {
-		id, _, _ := strings.Cut(line, "\t")
-		r = append(r, id)
+		if id, _, ok := strings.Cut(line, "\t"); ok {
+			r = append(r, id)
+		}
 	}
 	return strings.Join(r, ",")
 }
@@ -116,6 +114,15 @@ func TestFind(t *testing.T) {
 		{FindIn{Mailbox: "dulezite"}, "11"},
 		{FindIn{UnreadOnly: true}, "10"},
 		{FindIn{Limit: 1}, "11"},
+		{FindIn{Limit: 1, Offset: 1}, "10"},
+		{FindIn{FlaggedOnly: true}, "11"},
+		{FindIn{From: "ucitel"}, "10"},
+		{FindIn{From: "tomas"}, ""}, // only a recipient
+		{FindIn{To: "tomas"}, "11"},
+		{FindIn{Subject: "krajsky"}, ""}, // only in the body
+		{FindIn{Subject: "SCHUZE", From: "pg.cz", Query: "soud"}, "10"},
+		{FindIn{Since: "2025-11-25"}, "11"},
+		{FindIn{Before: "2025-11-25"}, "10"},
 	} {
 		out, err := m.Find(context.Background(), c.in)
 		if err != nil {
@@ -128,6 +135,12 @@ func TestFind(t *testing.T) {
 	if _, err := m.Find(context.Background(), FindIn{Account: "nope"}); err == nil {
 		t.Error("unknown account: want error")
 	}
+	if _, err := m.Find(context.Background(), FindIn{Since: "yesterday"}); err == nil {
+		t.Error("bad day: want error")
+	}
+	if out, _ := m.Find(context.Background(), FindIn{Limit: 1}); !strings.Contains(out, "continue with offset 1") {
+		t.Errorf("no hint about the next page: %s", out)
+	}
 }
 
 func TestLocateAndList(t *testing.T) {
@@ -137,7 +150,7 @@ func TestLocateAndList(t *testing.T) {
 		t.Errorf("locate = %q, %q, %v", acct, box, err)
 	}
 	out, err := m.ListMailboxes(context.Background())
-	if err != nil || out != "PG Plzeň\tINBOX\nOsobní\t[Gmail]/All Mail\nOsobní\t[Gmail]/Důležité\nOsobní\tINBOX" {
+	if err != nil || out != "PG Plzeň\tINBOX\t1\t1\nOsobní\t[Gmail]/All Mail\t1\t0\nOsobní\t[Gmail]/Důležité\t1\t0\nOsobní\tINBOX\t1\t0" {
 		t.Errorf("list = %q, %v", out, err)
 	}
 }
@@ -232,17 +245,17 @@ func TestAttachment(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeEmlx(t, filepath.Join(msgs, "11.emlx"), attachMessage)
-	r, err := m.Attachment(context.Background(), 11, 1)
+	r, err := m.Attachment(context.Background(), AttachmentIn{"11", 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c := r.Resource; string(c.Blob) != "a,\xe8\n" || c.MIMEType != "text/csv" || c.URI != "mailgate://attachment/11/1/p%C5%99%C3%ADloha.csv" {
 		t.Errorf("got %q %q %q", c.URI, c.MIMEType, c.Blob)
 	}
-	if _, err := m.Attachment(context.Background(), 11, 3); err == nil {
+	if _, err := m.Attachment(context.Background(), AttachmentIn{"11", 3}); err == nil {
 		t.Error("attachment 3 of 2: want error")
 	}
-	if _, err := m.Attachment(context.Background(), 10, 1); err == nil {
+	if _, err := m.Attachment(context.Background(), AttachmentIn{"10", 1}); err == nil {
 		t.Error("message without attachments: want error")
 	}
 }

@@ -1,14 +1,70 @@
 # mailgate
 
-Gives AI coding agents (Claude Code, also sandboxed by nono inside T3 Code) access to Apple Mail:
-search all accounts, read messages and their attachments, draft replies in the original thread and new
-messages, with attachments. It never sends mail.
+Gives AI agents access to e-mail: search all accounts at once, read messages and their attachments, draft
+replies in the original thread and new messages, with attachments. It never sends mail.
 
-Sandboxed agents cannot send Apple Events to Mail, so mailgate runs as a LaunchAgent outside the
+There are two ways to run it, with the same tools:
+
+| | Apple Mail (`mailgate serve`) | IMAP (`mailgate stdio`) |
+|---|---|---|
+| For | someone who uses Apple Mail | someone who reads mail on the web or elsewhere |
+| Agent | Claude Code, also sandboxed (nono, T3 Code) | Claude Desktop, any agent that starts a local MCP server |
+| Accounts | all accounts in Mail, also Exchange | IMAP with a password; not Microsoft 365 |
+| Search | own index, ignores diacritics | the mail server's, diacritics matter |
+| Needs | Full Disk Access, Accessibility, Go to build | nothing, one file |
+| Install | [below](#install-with-apple-mail) | [below](#install-with-claude-desktop-no-apple-mail) |
+
+Sandboxed agents cannot send Apple Events to Mail, so `mailgate serve` runs as a LaunchAgent outside the
 sandbox and serves MCP over HTTP on `127.0.0.1:8788`. The macOS privacy permissions belong to
 `/usr/local/bin/mailgate`, not to the agent.
 
+## Install with Claude Desktop, no Apple Mail
+
+On a Mac with Go, build one file that runs on Intel and Apple silicon:
+
+```sh
+make dist    # bin/mailgate-macos
+```
+
+Before you start, get a password for each account:
+
+- **Seznam, also with an own domain**: allow IMAP in the settings of Email; with two-step verification create an
+  app password (Heslo pro aplikace) in the account settings.
+- **Gmail**: https://myaccount.google.com/apppasswords, needs 2-Step Verification.
+- **iCloud**: https://account.apple.com > Sign-In and Security > App-Specific Passwords.
+- **Outlook, Hotmail, Microsoft 365**: do not work, Microsoft allows only OAuth.
+
+Copy the file to the other Mac, quit Claude Desktop there and run in Terminal:
+
+```sh
+cd ~/Downloads
+xattr -d com.apple.quarantine mailgate-macos    # "No such xattr" is fine
+chmod +x mailgate-macos
+./mailgate-macos setup
+```
+
+It asks for each account, finds the IMAP server by the domain, tests the login, saves the password to the
+keychain, copies itself to `~/Library/Application Support/mailgate/bin` and adds itself to Claude Desktop's config
+(the old config is kept as `.bak`). Open Claude Desktop and ask it to list your mailboxes. Run `setup` again to add
+an account, change a password or upgrade.
+
+Claude on the phone cannot use it: the phone app reaches only servers on the internet, and mailgate runs only on
+the Mac.
+
 ## How it works
+
+Reading, in both ways:
+
+- **Messages are fenced as untrusted**: every line the sender wrote is prefixed with a random marker, invisible
+  characters and image markup are neutralised, hidden HTML is left out, and links show where they lead.
+- **Findings come before the fence**: the SPF, DKIM and DMARC result, and warnings about text that looks like
+  prompt injection, look-alike letters, and links whose text names another site. They are hints, not a filter.
+- **Programs are blocked** as attachments, by extension and by content. Other files are returned unchanged.
+- **Conversation**: `get_message` also lists the other messages of the thread.
+- **Drafts take only simple HTML**: text formatting, lists, tables and links. Images and other remote content are
+  refused, because opening the draft would load them and a URL can carry data out.
+
+With Apple Mail:
 
 - **Search** reads Mail's own database (`~/Library/Mail/V*/MailData/Envelope Index`, read-only):
   all accounts and mailboxes, newest first, case and diacritics insensitive ("plzen" finds
@@ -18,8 +74,8 @@ sandbox and serves MCP over HTTP on `127.0.0.1:8788`. The macOS privacy permissi
   files into its own SQLite FTS5 index (`~/Library/Application Support/mailgate/bodies.db`),
   at start and every 5 minutes. The first run over a large mailbox takes a while; progress is in
   the log.
-- **Read** and **reply** use fixed AppleScripts; tool arguments are passed as script arguments,
-  never spliced into script source.
+- **Read** parses the message's `.emlx` file; for a message Mail has not downloaded it asks Mail.
+- AppleScripts are fixed; tool arguments are passed as script arguments, never spliced into script source.
 - **Reply** creates the reply in Mail (correct thread, receiving account, Mail's own quote), pastes
   the HTML text at the cursor via the clipboard, saves it to Drafts and leaves the window open.
   The clipboard is overwritten. A reply that Mail opens as plain text stays plain unless the HTML
@@ -39,14 +95,26 @@ sandbox and serves MCP over HTTP on `127.0.0.1:8788`. The macOS privacy permissi
   `.partial.emlx` the files come from its `Attachments` folder. The file is returned unchanged as an
   MCP embedded resource. An attachment Mail has not downloaded yet must be opened in Mail first.
 
+With IMAP:
+
+- Every call asks the servers, nothing is stored on the Mac. All accounts are searched at once; an account that
+  fails is reported and the others still answer.
+- **Search** covers the mailbox with all mail (Gmail) or every mailbox. When the server finds nothing, subjects and
+  people of the newest 500 messages in each mailbox are compared without diacritics.
+- **Reading** does not mark messages as read. **Drafts** go to the account's Drafts mailbox and show up on the web.
+- A refused login is not repeated for a minute, so that retries do not lock the account.
+
 ## Threat model
 
-Any local process of your user can call the endpoint, as it could run `osascript` itself. Browser
+Any local process of your user can call the endpoint of `mailgate serve`, as it could run `osascript` itself. Browser
 requests are rejected (cross-origin and DNS-rebinding protection). The agent can read all mail and
 create drafts, but nothing is sent without you pressing Send. A draft can carry any file your user
 can read as an attachment, so check attachments before sending a draft you did not ask for.
 
-## Install
+A message can try to give the agent orders (prompt injection). The fence and the warnings make that less likely to
+work, they do not prevent it. mailgate itself has no way to send data out, but an agent with a browser or a shell has.
+
+## Install with Apple Mail
 
 Prerequisites: macOS, Go 1.26.4 or newer.
 
@@ -91,7 +159,11 @@ myaccount.google.com/apppasswords, needs 2-Step Verification) and store it in th
 security add-generic-password -s mailgate -a iCloud -w
 ```
 
-The config is read on every draft, no restart needed. `compose_message` uses IMAP only when `from`
+Optional keys of an account: `drafts` (the Drafts mailbox, when it is not found by itself) and `auth_server` (the id
+your provider writes first in the `Authentication-Results` header, to mark the sender check as verified; known for
+Gmail). With `mailgate stdio` also `name` and `addresses`, the user's name and addresses.
+
+The config is read on every call, no restart needed. `compose_message` uses IMAP only when `from`
 is given and belongs to a configured account.
 
 ## Claude Code setup
@@ -109,11 +181,12 @@ Ask the agent:
 1. "List my mailboxes." - every Mail account appears.
 2. "Find e-mails from <name without diacritics>." - finds senders written with diacritics.
 3. "Find e-mails mentioning <a word only in a message body>." - found via the body index.
-4. "Read the newest one." - headers and body.
+4. "Read the newest one." - headers, sender check, body and the other messages of its conversation.
 5. "Draft a reply with a bold word and two bullets." - a reply window opens in the thread with
    formatting and the quote below; the draft is in Drafts; nothing is sent.
 6. "Get the attachment of <a message with a PDF>." - the PDF file.
-7. "Write a new e-mail to me with <a file> attached." - a new message window with the text and the
+7. "Show starred messages from November." - the date and flag filters.
+8. "Write a new e-mail to me with <a file> attached." - a new message window with the text and the
    attachment; the draft is in Drafts; nothing is sent.
 
 ## Troubleshooting
@@ -125,13 +198,21 @@ Ask the agent:
 | Reply window opens but stays empty | Grant Accessibility to `/usr/local/bin/mailgate` |
 | Result says `not saved via IMAP: ...` | The reason follows: missing keychain password, wrong host/user, or a Google Workspace that disallows app passwords |
 | New or renamed account missing | `launchctl kickstart -k gui/$(id -u)/cz.tbedrich.mailgate` (account names are cached) |
+| Claude Desktop does not show mailgate | Quit it with Cmd-Q and open it again; errors are in `~/Library/Logs/Claude/mcp-server-mailgate.log` |
+| `login refused` | Use an app password and check that the provider allows IMAP, then run `mailgate setup` again |
+| `Drafts mailbox not found` | Set `drafts` of the account in the config to its name from `list_mailboxes` |
 | Body search finds nothing | The first indexing is still running - check `index updated` in the log |
 
 ## Upgrade
 
 `git pull && make install`. With the `make cert` certificate the permissions stay; with an ad-hoc
-signature remove mailgate from Full Disk Access and Accessibility and add it again.
+signature remove mailgate from Full Disk Access and Accessibility and add it again. Restart running agent sessions,
+they keep the old tool definitions.
 
 ## Uninstall
 
 `make uninstall`, then follow the printed manual cleanup.
+
+With Claude Desktop: remove `mailgate` from `mcpServers` in
+`~/Library/Application Support/Claude/claude_desktop_config.json`, delete `~/Library/Application Support/mailgate` and the
+`mailgate` passwords in Keychain Access.

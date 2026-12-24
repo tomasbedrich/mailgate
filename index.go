@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -22,8 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/text/encoding/htmlindex"
 )
 
 // Index is a full-text index of message bodies. Mail's Spotlight data cannot be queried by file,
@@ -137,8 +134,8 @@ func (x *Index) Update(ctx context.Context) error {
 	return nil
 }
 
-// readEmlx parses an .emlx file: a byte count line, the RFC 822 message, a plist.
-func readEmlx(path string) (*mail.Message, error) {
+// readEmlx returns the RFC 822 message of an .emlx file: a byte count line, the message, a plist.
+func readEmlx(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -156,15 +153,16 @@ func readEmlx(path string) (*mail.Message, error) {
 	}
 	b, err := io.ReadAll(io.LimitReader(r, n))
 	f.Close()
-	if err != nil {
-		return nil, err
-	}
-	return mail.ReadMessage(bytes.NewReader(b))
+	return b, err
 }
 
 // emlxText returns the searchable text of an .emlx file.
 func emlxText(path string) (string, error) {
-	msg, err := readEmlx(path)
+	raw, err := readEmlx(path)
+	if err != nil {
+		return "", err
+	}
+	msg, err := parseMessage(raw)
 	if err != nil {
 		return "", err
 	}
@@ -218,13 +216,7 @@ func partText(h textproto.MIMEHeader, body io.Reader, depth int) string {
 		}
 		return msg.Header.Get("Subject") + "\n" + partText(textproto.MIMEHeader(msg.Header), msg.Body, depth+1)
 	case mt == "text/plain" || mt == "text/html":
-		if cs := params["charset"]; cs != "" {
-			if e, err := htmlindex.Get(cs); err == nil {
-				body = e.NewDecoder().Reader(body)
-			}
-		}
-		b, _ := io.ReadAll(io.LimitReader(body, maxBody))
-		s := string(b)
+		s := decodeText(params, body)
 		if mt == "text/html" {
 			s = html.UnescapeString(reTag.ReplaceAllString(reScript.ReplaceAllString(s, " "), " "))
 		}

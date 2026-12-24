@@ -6,7 +6,7 @@ BIN := /usr/local/bin/mailgate
 # they survive upgrades; an ad-hoc signature changes with every build and loses them.
 SIGN_ID ?= mailgate
 
-.PHONY: build test install uninstall cert
+.PHONY: build dist test install uninstall cert
 
 build:
 	go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/mailgate .
@@ -16,6 +16,15 @@ build:
 		echo "warning: no '$(SIGN_ID)' certificate (run make cert), signing ad hoc - permissions reset on every install"; \
 		codesign -f -s - -i $(LABEL) -o runtime --entitlements entitlements.plist bin/mailgate; \
 	fi
+
+# One file for a Mac without Go, Intel or Apple silicon: run it there as `mailgate setup`.
+dist:
+	mkdir -p bin
+	GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/mailgate-arm64 .
+	GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/mailgate-amd64 .
+	lipo -create -output bin/mailgate-macos bin/mailgate-arm64 bin/mailgate-amd64
+	rm bin/mailgate-arm64 bin/mailgate-amd64
+	codesign -f -s - -i $(LABEL) -o runtime bin/mailgate-macos
 
 cert:
 	@if security find-certificate -c "$(SIGN_ID)" >/dev/null 2>&1; then echo "certificate '$(SIGN_ID)' already exists"; exit 1; fi
