@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -420,7 +421,9 @@ func TestWizard(t *testing.T) {
 	stored := map[string]string{}
 	secrets := []string{"wrong", "tajné"}
 	w := &wizard{
-		in:  bufio.NewReader(strings.NewReader("nesmysl\njan@firma.cz\nPráce\nJan Novák\n\nDrafts\nRozepsáno\ny\nx@outlook.com\nn\nJan\n")),
+		// First run: a bad address, a wrong password and a mailbox that does not exist; then the menu
+		// rejects an Outlook address and an unknown choice.
+		in:  bufio.NewReader(strings.NewReader("nesmysl\njan@firma.cz\nPráce\nJan Novák\n\nDrafts\nRozepsáno\nJan\na\nx@outlook.com\nz\n\n")),
 		out: &out,
 		secret: func() (string, error) {
 			s := secrets[0]
@@ -439,12 +442,16 @@ func TestWizard(t *testing.T) {
 		},
 	}
 	var cfg config
-	if err := w.run(&cfg, func() error { return nil }); err != nil {
+	saves := 0
+	if err := w.run(&cfg, func() error { saves++; return nil }); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	ia := cfg.IMAP["Práce"]
 	if len(cfg.IMAP) != 1 || ia.Host != "imap.seznam.cz" || ia.Drafts != "Rozepsáno" || ia.User != "jan@firma.cz" || ia.Name != "Jan Novák" || stored["Práce"] != "tajné" || cfg.Signature != "Jan" {
 		t.Errorf("config %+v, stored %v\n%s", cfg, stored, out.String())
+	}
+	if saves < 2 || !strings.Contains(out.String(), "1  Práce  jan@firma.cz  imap.seznam.cz") || !strings.Contains(out.String(), "cannot be added") {
+		t.Errorf("%d saves\n%s", saves, out.String())
 	}
 	b, _ := json.Marshal(cfg)
 	if strings.Contains(string(b), "tajné") {
@@ -454,17 +461,26 @@ func TestWizard(t *testing.T) {
 
 func TestWizardChanges(t *testing.T) {
 	var out strings.Builder
-	stores, checks := 0, []error{errors.New("no such host"), nil, nil}
+	stores, forgotten := 0, []string{}
+	secrets := []string{"", "new", "new", "p"}
+	checks := []error{errors.New("no such host"), nil, nil, nil}
+	var passes []string
 	w := &wizard{
-		// The known address keeps its name; the server is asked for again after a network error.
-		in:     bufio.NewReader(strings.NewReader("JAN@firma.cz\n\nbad.host\nimap.firma.cz\ny\nb@firma.cz\n\n\n\ny\n\n-\n")),
-		out:    &out,
-		secret: func() (string, error) { return "p", nil },
+		// Change account 1 keeping its password, with the server asked for again after a network error and a
+		// keychain failure; add b@firma.cz, which gets its address as the name; clear the signature; remove
+		// b@firma.cz, now the first.
+		in: bufio.NewReader(strings.NewReader("1\n\nbad.host\nimap.firma.cz\n" +
+			"a\nb@firma.cz\n\n\n\n" + "s\n-\n" + "r\n1\ny\n" + "\n")),
+		out: &out,
+		secret: func() (string, error) {
+			s := secrets[0]
+			secrets = secrets[1:]
+			return s, nil
+		},
 		check: func(ia *imapAccount) (string, []string, error) {
+			passes = append(passes, ia.pass)
 			err := checks[0]
-			if len(checks) > 1 {
-				checks = checks[1:]
-			}
+			checks = checks[1:]
 			return "Drafts", nil, err
 		},
 		store: func(a, p string) error {
@@ -473,19 +489,50 @@ func TestWizardChanges(t *testing.T) {
 			}
 			return nil
 		},
-		mx: func(string) ([]*net.MX, error) { return nil, errors.New("none") },
+		stored: func(a string) (string, error) { return "saved", nil },
+		forget: func(a string) error { forgotten = append(forgotten, a); return nil },
+		mx:     func(string) ([]*net.MX, error) { return nil, errors.New("none") },
 	}
 	cfg := config{Signature: "old", IMAP: map[string]imapAccount{"firma.cz": {User: "jan@firma.cz", Host: "old", Name: "Jan", AuthServer: "mx"}}}
 	saves := 0
 	if err := w.run(&cfg, func() error { saves++; return nil }); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
-	a, b := cfg.IMAP["firma.cz"], cfg.IMAP["b@firma.cz"]
-	if len(cfg.IMAP) != 2 || a.Host != "imap.firma.cz" || a.Name != "Jan" || a.AuthServer != "mx" || b.User != "b@firma.cz" || cfg.Signature != "" {
+	a := cfg.IMAP["firma.cz"]
+	if len(cfg.IMAP) != 1 || a.Host != "imap.firma.cz" || a.Name != "Jan" || a.AuthServer != "mx" || cfg.Signature != "" {
 		t.Errorf("config %+v\n%s", cfg, out.String())
 	}
-	if saves < 2 || stores != 3 {
-		t.Errorf("%d saves, %d stores", saves, stores)
+	if saves != 4 || stores != 3 || !slices.Equal(forgotten, []string{"b@firma.cz"}) || passes[0] != "saved" {
+		t.Errorf("%d saves, %d stores, forgotten %v, passwords %v\n%s", saves, stores, forgotten, passes, out.String())
+	}
+}
+
+func TestView(t *testing.T) {
+	dir := t.TempDir()
+	claude := filepath.Join(dir, "claude.json")
+	var out strings.Builder
+	if err := view(&out, false, dir, claude, nil); err != nil || !strings.Contains(out.String(), "not connected") ||
+		!strings.Contains(out.String(), "No accounts") {
+		t.Errorf("%v\n%s", err, out.String())
+	}
+	writeJSON(filepath.Join(dir, "config.json"), config{Signature: "Jan", IMAP: map[string]imapAccount{
+		"Práce": {User: "jan@firma.cz", Host: "imap.seznam.cz"},
+		"Home":  {User: "me@gmail.com", Host: "imap.gmail.com", Drafts: "[Gmail]/Drafts"},
+	}})
+	connectClaude(claude, filepath.Join(dir, "bin", "mailgate"))
+	out.Reset()
+	if err := view(&out, false, dir, claude, func(a string) bool { return a == "Home" }); err != nil {
+		t.Fatal(err)
+	}
+	s := out.String()
+	for _, want := range []string{"Claude Desktop  connected", "Signature       Jan", "Drafts       [Gmail]/Drafts",
+		"Drafts       found automatically", "Password     saved in the keychain", "Password     missing"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("no %q in\n%s", want, s)
+		}
+	}
+	if strings.Index(s, "Home") > strings.Index(s, "Práce") {
+		t.Errorf("accounts are not sorted\n%s", s)
 	}
 }
 

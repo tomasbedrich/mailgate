@@ -20,7 +20,8 @@ const (
 	usage = `usage:
   mailgate serve    serve Apple Mail over HTTP on 127.0.0.1:8788
   mailgate stdio    serve the IMAP accounts of the config over stdio, without Apple Mail
-  mailgate setup    add IMAP accounts and connect Claude Desktop
+  mailgate setup    add, change or remove IMAP accounts and connect Claude Desktop
+  mailgate view     show the accounts, the signature and whether Claude Desktop is connected
   mailgate version`
 	addr = "127.0.0.1:8788"
 )
@@ -165,6 +166,7 @@ func main() {
 		fatal(err)
 	}
 	data := home + "/Library/Application Support/mailgate"
+	claude := home + "/Library/Application Support/Claude/claude_desktop_config.json"
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -179,7 +181,9 @@ func main() {
 		}
 	case "setup":
 		stop() // Ctrl-C ends the questions
-		err = setup(data, home+"/Library/Application Support/Claude/claude_desktop_config.json")
+		err = setup(data, claude)
+	case "view":
+		err = view(os.Stdout, colorful(os.Stdout), data, claude, hasPassword)
 	case "version":
 		fmt.Println(version)
 	default:

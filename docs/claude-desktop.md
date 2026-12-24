@@ -39,12 +39,13 @@ mailgate now asks a few questions. The value in square brackets is used when you
 | Question | Answer |
 |---|---|
 | E-mail address | Your address |
-| Name of the account for Claude | Any name, such as `Home` |
+| Short name of the account | Any name, such as `Home` |
 | Your name, shown to recipients | Your name as it should appear in your mail |
 | IMAP server | Press Enter, mailgate finds it for the common providers |
 | Password | Paste the password from step 1. **Nothing appears while you type or paste, that is normal** |
-| Add another account? | `y` or `n` |
-| Signature below drafts | For example your name, or `-` for none |
+| Signature | For example your name, or `-` for none |
+
+Then mailgate shows your accounts and a menu: `a` adds another account, Enter finishes.
 
 When it says `Done`, you can delete `mailgate-macos` and `mailgate-macos.zip` from Downloads.
 
@@ -63,14 +64,21 @@ did not ask for, say no.
 
 ## Change, upgrade, remove
 
-- **Add an account or change a password**: quit Claude Desktop and run this in Terminal. For a new password enter the same
-  address again.
+- **See the settings**: run this in Terminal. It shows the accounts, the signature, whether each password is saved and
+  whether Claude Desktop is connected. It never shows a password.
+
+  ```sh
+  "$HOME/Library/Application Support/mailgate/bin/mailgate" view
+  ```
+
+- **Add, change or remove an account, or change a password or the signature**: quit Claude Desktop and run the command
+  below. A menu lists your accounts: type `a` to add one, its number to change it, `r` to remove one, `s` for the signature.
 
   ```sh
   "$HOME/Library/Application Support/mailgate/bin/mailgate" setup
   ```
 
-- **Upgrade**: do steps 2 and 3 again. When it asks for an address, press Enter to keep your accounts.
+- **Upgrade**: do steps 2 and 3 again. When the menu appears, press Enter to keep your accounts.
 - **Remove**:
   1. In `~/Library/Application Support/Claude/claude_desktop_config.json` delete `mailgate` from `mcpServers`.
   2. Delete the folder `~/Library/Application Support/mailgate`.

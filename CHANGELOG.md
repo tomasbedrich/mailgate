@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `mailgate view` shows the accounts, the signature, whether each password is in the keychain and whether Claude Desktop is
+  connected.
+
+### Changed
+
+- `mailgate setup` explains what it does, and on a later run shows the accounts in a menu to add, change or remove one or
+  change the signature. A changed account can keep its saved password.
+
 ## [0.1.0] - 2026-12-24
 
 First public release.
