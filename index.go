@@ -5,14 +5,12 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/base64"
+	"encoding/hex"
 	"html"
 	"io"
 	"io/fs"
 	"log/slog"
-	"mime"
 	"mime/multipart"
-	"mime/quotedprintable"
 	"net/mail"
 	"net/textproto"
 	"net/url"
@@ -22,8 +20,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/text/encoding/htmlindex"
 )
 
 // Index is a full-text index of message bodies. Mail's Spotlight data cannot be queried by file,
@@ -137,8 +133,8 @@ func (x *Index) Update(ctx context.Context) error {
 	return nil
 }
 
-// readEmlx parses an .emlx file: a byte count line, the RFC 822 message, a plist.
-func readEmlx(path string) (*mail.Message, error) {
+// readEmlx returns the RFC 822 message of an .emlx file: a byte count line, the message, a plist.
+func readEmlx(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -156,15 +152,16 @@ func readEmlx(path string) (*mail.Message, error) {
 	}
 	b, err := io.ReadAll(io.LimitReader(r, n))
 	f.Close()
-	if err != nil {
-		return nil, err
-	}
-	return mail.ReadMessage(bytes.NewReader(b))
+	return b, err
 }
 
 // emlxText returns the searchable text of an .emlx file.
 func emlxText(path string) (string, error) {
-	msg, err := readEmlx(path)
+	raw, err := readEmlx(path)
+	if err != nil {
+		return "", err
+	}
+	msg, err := parseMessage(raw)
 	if err != nil {
 		return "", err
 	}
@@ -174,11 +171,93 @@ func emlxText(path string) (string, error) {
 func decodeTransfer(h textproto.MIMEHeader, body io.Reader) io.Reader {
 	switch strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding"))) {
 	case "quoted-printable":
-		return quotedprintable.NewReader(body)
+		return &decoder{body: body, decode: decodeQuoted}
 	case "base64":
-		return base64.NewDecoder(base64.StdEncoding, body)
+		return &decoder{body: body, decode: decodeBase64}
 	}
 	return body
+}
+
+// decoder decodes the whole body on the first read.
+type decoder struct {
+	body   io.Reader
+	decode func([]byte) []byte
+	out    *bytes.Reader
+}
+
+func (d *decoder) Read(p []byte) (int, error) {
+	if d.out == nil {
+		b, _ := io.ReadAll(d.body)
+		d.out = bytes.NewReader(d.decode(b))
+	}
+	return d.out.Read(p)
+}
+
+// decodeQuoted decodes quoted-printable. Unlike the standard library it keeps what is malformed,
+// where that one would drop the rest of the text.
+func decodeQuoted(b []byte) []byte {
+	out := make([]byte, 0, len(b))
+	for line := range bytes.Lines(b) {
+		text := bytes.TrimRight(line, " \t\r\n")
+		end := []byte("\n")
+		if len(line) == 0 || line[len(line)-1] != '\n' {
+			text, end = line, nil
+		} else if bytes.HasSuffix(line, []byte("\r\n")) {
+			end = []byte("\r\n")
+		}
+		if t, soft := bytes.CutSuffix(text, []byte("=")); soft {
+			text, end = t, nil
+		}
+		for len(text) > 0 {
+			if text[0] == '=' && len(text) > 2 {
+				if n, err := hex.DecodeString(string(text[1:3])); err == nil {
+					out, text = append(out, n[0]), text[3:]
+					continue
+				}
+			}
+			out, text = append(out, text[0]), text[1:]
+		}
+		out = append(out, end...)
+	}
+	return out
+}
+
+var base64Values = func() (t [256]int8) {
+	for i := range t {
+		t[i] = -1
+	}
+	for i, c := range []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") {
+		t[c] = int8(i)
+	}
+	return t
+}()
+
+var reBase64Line = regexp.MustCompile(`^[=\s]*([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{2}[A-Za-z0-9+/=]=)\s*(\n|$)`)
+
+// decodeBase64 skips foreign characters. It goes on after padding when more base64 follows, as
+// some senders join encoded pieces, and not when a mailing list added a plain footer.
+func decodeBase64(b []byte) []byte {
+	out := make([]byte, 0, len(b)/4*3)
+	var acc uint32
+	bits := 0
+	for i, c := range b {
+		if c == '=' && bits > 0 {
+			acc, bits = 0, 0
+			if !reBase64Line.Match(b[i:]) {
+				break
+			}
+		}
+		v := base64Values[c]
+		if v < 0 {
+			continue
+		}
+		acc, bits = acc<<6|uint32(v), bits+6
+		if bits >= 8 {
+			bits -= 8
+			out = append(out, byte(acc>>bits))
+		}
+	}
+	return out
 }
 
 var (
@@ -192,10 +271,7 @@ func partText(h textproto.MIMEHeader, body io.Reader, depth int) string {
 	if depth > 10 {
 		return ""
 	}
-	mt, params, err := mime.ParseMediaType(h.Get("Content-Type"))
-	if err != nil {
-		mt, params = "text/plain", nil
-	}
+	mt, params := mediaType(h, "text/plain")
 	body = decodeTransfer(h, body)
 	switch {
 	case strings.HasPrefix(mt, "multipart/"):
@@ -218,13 +294,7 @@ func partText(h textproto.MIMEHeader, body io.Reader, depth int) string {
 		}
 		return msg.Header.Get("Subject") + "\n" + partText(textproto.MIMEHeader(msg.Header), msg.Body, depth+1)
 	case mt == "text/plain" || mt == "text/html":
-		if cs := params["charset"]; cs != "" {
-			if e, err := htmlindex.Get(cs); err == nil {
-				body = e.NewDecoder().Reader(body)
-			}
-		}
-		b, _ := io.ReadAll(io.LimitReader(body, maxBody))
-		s := string(b)
+		s := decodeText(mt, params, body, maxBody)
 		if mt == "text/html" {
 			s = html.UnescapeString(reTag.ReplaceAllString(reScript.ReplaceAllString(s, " "), " "))
 		}

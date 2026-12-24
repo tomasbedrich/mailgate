@@ -41,7 +41,7 @@ func TestReplyDraft(t *testing.T) {
 		!strings.Contains(d.QuoteHTML, "Krajský soud") {
 		t.Errorf("quote: %q %q %q", d.Attribution, d.QuoteText, d.QuoteHTML)
 	}
-	d.Date, d.Signature, d.HTML = time.Now(), "Karel Dvořák", "<p>Ahoj,</p><p>díky<br>J.</p>"
+	d.Signature, d.HTML = "Karel Dvořák", "<p>Ahoj,</p><p>díky<br>J.</p>"
 
 	plain, htm, ct := built(t, d)
 	if want := "Ahoj,\n\ndíky\nJ.\n\nKarel Dvořák\n\n\n> On 16. 11. 2026, at 08:34, Jan Novák <jan@x.cz> wrote:\n> \n> Sídlo soudu"; plain != want || htm != "" || !strings.HasPrefix(ct, "text/plain") {
@@ -50,7 +50,7 @@ func TestReplyDraft(t *testing.T) {
 
 	f := filepath.Join(t.TempDir(), "příloha.csv")
 	os.WriteFile(f, []byte("a,b"), 0o600)
-	d.HTML, d.Rich, d.Attachments, d.Font, d.FontSize = "<p>je to <b>hotové</b></p>", true, []string{f}, "Helvetica", 13
+	d.HTML, d.Attachments, d.Font, d.FontSize = "<p>je to <b>hotové</b></p>", []string{f}, "Helvetica", 13
 	plain, htm, ct = built(t, d)
 	if !strings.HasPrefix(ct, "multipart/mixed") || !strings.HasPrefix(plain, "je to hotové") ||
 		!strings.Contains(htm, `<div style="font-family: 'Helvetica'; font-size: 13px"><p>je to <b>hotové</b></p><div><br></div><div>Karel Dvořák</div></div>`) ||

@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -14,20 +13,16 @@ import (
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
-	"net"
 	"net/mail"
 	"net/textproto"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/emersion/go-imap"
-	"github.com/emersion/go-imap/client"
 	"golang.org/x/text/encoding/htmlindex"
 )
 
@@ -43,7 +38,21 @@ type config struct {
 type imapAccount struct {
 	Host string `json:"host"`
 	User string `json:"user"`
-	pass string
+	// The fields below have defaults that fit most servers.
+	Name       string   `json:"name,omitempty"`        // the user's name in From, without Apple Mail only
+	Addresses  []string `json:"addresses,omitempty"`   // the user's addresses, without Apple Mail only; default is User
+	Drafts     string   `json:"drafts,omitempty"`      // the Drafts mailbox when it is not found by itself
+	AuthServer string   `json:"auth_server,omitempty"` // the server id to trust in Authentication-Results
+	pass       string
+}
+
+// authServer returns the id the account's server writes in Authentication-Results. Gmail puts its
+// own header on top of every message it receives.
+func (a imapAccount) authServer() string {
+	if a.AuthServer == "" && strings.HasPrefix(a.Host, "imap.gmail.com") {
+		return "mx.google.com"
+	}
+	return a.AuthServer
 }
 
 func loadConfig(path string) (config, error) {
@@ -67,49 +76,28 @@ func imapDest(c config, acct string) (*imapAccount, string) {
 	if !ok {
 		return nil, ""
 	}
-	out, err := exec.Command("/usr/bin/security", "find-generic-password", "-s", "mailgate", "-a", acct, "-w").Output()
-	if err != nil {
-		return nil, fmt.Sprintf("no IMAP password for %q in the keychain", acct)
+	var err error
+	if ia.pass, err = keychainPassword(acct); err != nil {
+		return nil, err.Error()
 	}
-	ia.pass = strings.TrimRight(string(out), "\n")
 	return &ia, ""
 }
 
-func appendDraft(ia *imapAccount, msg []byte) error {
-	addr := ia.Host
-	if _, _, err := net.SplitHostPort(addr); err != nil {
-		addr = net.JoinHostPort(addr, "993")
+func keychainPassword(acct string) (string, error) {
+	out, err := exec.Command("/usr/bin/security", "find-generic-password", "-s", "mailgate", "-a", acct, "-w").Output()
+	if err != nil {
+		return "", fmt.Errorf("no IMAP password for %q in the keychain", acct)
 	}
-	c, err := client.DialWithDialerTLS(&net.Dialer{Timeout: 30 * time.Second}, addr, nil)
+	return strings.TrimRight(string(out), "\n"), nil
+}
+
+func appendDraft(ia *imapAccount, msg []byte) error {
+	c, err := dialIMAP(ia)
 	if err != nil {
 		return err
 	}
 	defer c.Logout()
-	c.Timeout = 2 * time.Minute
-	if err := c.Login(ia.User, ia.pass); err != nil {
-		return err
-	}
-	boxes := make(chan *imap.MailboxInfo, 20)
-	done := make(chan error, 1)
-	go func() { done <- c.List("", "*", boxes) }()
-	// iCloud does not mark its Drafts mailbox with the special-use attribute.
-	drafts, named := "", ""
-	for b := range boxes {
-		if drafts == "" && slices.Contains(b.Attributes, imap.DraftsAttr) {
-			drafts = b.Name
-		}
-		if strings.EqualFold(b.Name, "Drafts") {
-			named = b.Name
-		}
-	}
-	if err := <-done; err != nil {
-		return err
-	}
-	drafts = cmp.Or(drafts, named)
-	if drafts == "" {
-		return errors.New("no mailbox marked \\Drafts or named Drafts")
-	}
-	return c.Append(drafts, []string{imap.DraftFlag, imap.SeenFlag}, time.Now(), bytes.NewBuffer(msg))
+	return saveDraft(c, ia, msg)
 }
 
 const accountInfoScript = `
@@ -239,7 +227,8 @@ func addrList(as []*mail.Address) string {
 // build renders the draft as Mail writes its own: plain text, or plain text and HTML when the
 // text has formatting, with the signature below the text and the quote below the signature.
 func (d *draft) build() ([]byte, error) {
-	text := htmlToText(d.HTML)
+	d.Date, d.Rich = time.Now(), reFormatting.MatchString(d.HTML)
+	text, _ := htmlToText(d.HTML, true)
 	if d.Signature != "" {
 		text += "\n\n" + d.Signature
 	}
@@ -303,88 +292,60 @@ func (d *draft) build() ([]byte, error) {
 }
 
 func quoteLines(s string) string {
-	lines := strings.Split(strings.TrimRight(strings.ReplaceAll(s, "\r\n", "\n"), "\n"), "\n")
+	lines := strings.Split(strings.TrimRight(lineEnds.Replace(s), "\n"), "\n")
 	for i, l := range lines {
 		lines[i] = "> " + l
 	}
 	return strings.Join(lines, "\n")
 }
 
-var (
-	rePara   = regexp.MustCompile(`(?i)</(p|h[1-6]|ul|ol|blockquote)>`)
-	reBreak  = regexp.MustCompile(`(?i)<br\s*/?>|</(div|li|tr)>`)
-	reItem   = regexp.MustCompile(`(?i)<li\b[^>]*>`)
-	reBlank  = regexp.MustCompile(`\n{3,}`)
-	reBodyIn = regexp.MustCompile(`(?is)<body\b[^>]*>(.*)</body>`)
-)
-
-func htmlToText(s string) string {
-	s = rePara.ReplaceAllString(reScript.ReplaceAllString(s, ""), "\n\n")
-	s = reItem.ReplaceAllString(reBreak.ReplaceAllString(s, "\n"), "- ")
-	s = html.UnescapeString(reTag.ReplaceAllString(s, ""))
-	return strings.TrimSpace(reBlank.ReplaceAllString(s, "\n\n"))
-}
-
 // textParts finds the first text/plain and text/html body of a message, skipping attachments.
 func textParts(h textproto.MIMEHeader, body io.Reader, plain, htm *string, depth int) {
-	if depth > 10 {
+	if depth > maxDepth {
 		return
 	}
 	if d, _, _ := mime.ParseMediaType(h.Get("Content-Disposition")); d == "attachment" {
 		return
 	}
-	mt, params, err := mime.ParseMediaType(h.Get("Content-Type"))
-	if err != nil {
-		mt, params = "text/plain", nil
-	}
+	mt, params := mediaType(h, "text/plain")
 	body = decodeTransfer(h, body)
 	switch {
 	case strings.HasPrefix(mt, "multipart/"):
 		mr := multipart.NewReader(body, params["boundary"])
-		for {
+		for range maxParts {
 			p, err := mr.NextRawPart()
 			if err != nil {
 				return
 			}
 			textParts(p.Header, p, plain, htm, depth+1)
 		}
+		return
 	case mt == "text/plain" && *plain == "", mt == "text/html" && *htm == "":
-		if cs := params["charset"]; cs != "" {
-			if e, err := htmlindex.Get(cs); err == nil {
-				body = e.NewDecoder().Reader(body)
-			}
-		}
-		b, _ := io.ReadAll(io.LimitReader(body, maxBody))
-		if mt == "text/plain" {
-			*plain = string(b)
+		if s := decodeText(mt, params, body, maxReadBody); mt == "text/plain" {
+			*plain = s
 		} else {
-			*htm = string(b)
+			*htm = s
 		}
 	}
 }
 
 // quoteOf returns Mail's attribution line and the original's text and HTML to quote.
-// ponytail: inline images (cid:) of the original are not carried into the quote.
+// Images of the original are not carried into the quote.
 func quoteOf(orig *mail.Message) (attribution, text, htm string) {
 	var plain, rich string
 	textParts(textproto.MIMEHeader(orig.Header), orig.Body, &plain, &rich, 0)
-	text, htm = plain, rich
+	text = plain
 	if text == "" {
-		text = htmlToText(rich)
+		text, _ = htmlToText(rich, false)
 	}
-	if m := reBodyIn.FindStringSubmatch(htm); m != nil {
-		htm = m[1]
-	}
-	htm = reScript.ReplaceAllString(htm, "")
-	if htm == "" {
-		htm = strings.ReplaceAll(html.EscapeString(plain), "\n", "<br>")
+	text = lineEnds.Replace(text)
+	htm, err := cleanQuote(rich)
+	if err != nil || strings.TrimSpace(htm) == "" {
+		htm = strings.ReplaceAll(html.EscapeString(text), "\n", "<br>")
 	}
 	sender := orig.Header.Get("From")
-	if as, err := (&mail.AddressParser{WordDecoder: wordDecoder}).ParseList(sender); err == nil && len(as) > 0 {
-		sender = as[0].Address
-		if as[0].Name != "" {
-			sender = as[0].Name + " <" + as[0].Address + ">"
-		}
+	if as := parseList(sender); len(as) > 0 {
+		sender = person(as[0].Name, as[0].Address)
 	}
 	attribution = sender + " wrote:"
 	if t, err := orig.Header.Date(); err == nil {
@@ -411,6 +372,12 @@ func decodeHeader(s string) string {
 	return s
 }
 
+// parseList parses a From, To or similar header, nil when it is empty or malformed.
+func parseList(h string) []*mail.Address {
+	as, _ := (&mail.AddressParser{WordDecoder: wordDecoder}).ParseList(h)
+	return as
+}
+
 func parseAddrs(ss []string) []*mail.Address {
 	var out []*mail.Address
 	for _, s := range ss {
@@ -426,14 +393,7 @@ func parseAddrs(ss []string) []*mail.Address {
 // replyDraft addresses a reply like Mail: to Reply-To or From, with reply all also to the original
 // To and Cc, never to the account's own addresses, from the address the message was sent to.
 func replyDraft(orig *mail.Message, acct mailAccount, all bool) *draft {
-	hl := func(k string) []*mail.Address {
-		h := orig.Header.Get(k)
-		if h == "" {
-			return nil
-		}
-		as, _ := (&mail.AddressParser{WordDecoder: wordDecoder}).ParseList(h)
-		return as
-	}
+	hl := func(k string) []*mail.Address { return parseList(orig.Header.Get(k)) }
 	d := &draft{From: &mail.Address{Name: acct.FullName}}
 	for _, a := range slices.Concat(hl("To"), hl("Cc"), hl("Delivered-To")) {
 		if acct.owns(a.Address) {
@@ -467,15 +427,27 @@ func replyDraft(orig *mail.Message, acct mailAccount, all bool) *draft {
 	if !strings.HasPrefix(strings.ToLower(d.Subject), "re:") {
 		d.Subject = "Re: " + d.Subject
 	}
-	id := strings.TrimSpace(orig.Header.Get("Message-ID"))
-	d.InReplyTo = id
-	d.References = strings.TrimSpace(strings.Join(strings.Fields(orig.Header.Get("References")+" "+id), " "))
+	d.InReplyTo = strings.Join(strings.Fields(orig.Header.Get("Message-ID")), " ")
+	d.References = strings.Join(strings.Fields(orig.Header.Get("References")+" "+d.InReplyTo), " ")
 	return d
+}
+
+// draft builds the reply to orig from the account that received it.
+func (in ReplyIn) draft(orig *mail.Message, acct mailAccount) *draft {
+	d := replyDraft(orig, acct, in.ReplyAll)
+	d.Attribution, d.QuoteText, d.QuoteHTML = quoteOf(orig)
+	d.HTML, d.Attachments = in.HTML, in.Attachments
+	return d
+}
+
+func (in ComposeIn) draft(from *mail.Address) *draft {
+	return &draft{From: from, To: parseAddrs(in.To), Cc: parseAddrs(in.Cc), Bcc: parseAddrs(in.Bcc),
+		Subject: in.Subject, HTML: in.HTML, Attachments: in.Attachments}
 }
 
 // imapReply stores a reply via IMAP. When it returns no output the draft goes through Mail's UI,
 // and why says why, if there is a reason to report.
-func (m *Mail) imapReply(ctx context.Context, in ReplyIn, acct string) (out, why string) {
+func (m *Mail) imapReply(ctx context.Context, in ReplyIn, id int64, acct string) (out, why string) {
 	cfg, err := loadConfig(m.Config)
 	if err != nil {
 		return "", err.Error()
@@ -484,11 +456,15 @@ func (m *Mail) imapReply(ctx context.Context, in ReplyIn, acct string) (out, why
 	if ia == nil {
 		return "", why
 	}
-	p, err := m.emlxPath(ctx, in.ID)
+	p, err := m.emlxPath(ctx, id)
 	if err != nil {
 		return "", err.Error()
 	}
-	orig, err := readEmlx(p)
+	raw, err := readEmlx(p)
+	if err != nil {
+		return "", err.Error()
+	}
+	orig, err := parseMessage(raw)
 	if err != nil {
 		return "", err.Error()
 	}
@@ -500,10 +476,7 @@ func (m *Mail) imapReply(ctx context.Context, in ReplyIn, acct string) (out, why
 	if i < 0 {
 		return "", fmt.Sprintf("account %q not found in Mail", acct)
 	}
-	d := replyDraft(orig, accts[i], in.ReplyAll)
-	d.Attribution, d.QuoteText, d.QuoteHTML = quoteOf(orig)
-	d.HTML, d.Attachments = in.HTML, in.Attachments
-	return m.storeDraft(ctx, acct, ia, cfg, d, font, size)
+	return m.storeDraft(ctx, acct, ia, cfg, in.draft(orig, accts[i]), font, size)
 }
 
 // imapCompose is imapReply for a new message; the account is the one owning the from address.
@@ -537,14 +510,11 @@ func (m *Mail) imapCompose(ctx context.Context, in ComposeIn) (out, why string) 
 	if from.Name == "" {
 		from.Name = accts[i].FullName
 	}
-	d := &draft{From: from, To: parseAddrs(in.To), Cc: parseAddrs(in.Cc), Bcc: parseAddrs(in.Bcc),
-		Subject: in.Subject, HTML: in.HTML, Attachments: in.Attachments}
-	return m.storeDraft(ctx, accts[i].Name, ia, cfg, d, font, size)
+	return m.storeDraft(ctx, accts[i].Name, ia, cfg, in.draft(from), font, size)
 }
 
 func (m *Mail) storeDraft(ctx context.Context, acct string, ia *imapAccount, cfg config, d *draft, font string, size int) (out, why string) {
-	d.Date, d.Signature, d.Font, d.FontSize = time.Now(), cfg.Signature, font, size
-	d.Rich = reFormatting.MatchString(d.HTML)
+	d.Signature, d.Font, d.FontSize = cfg.Signature, font, size
 	msg, err := d.build()
 	if err != nil {
 		return "", err.Error()
@@ -556,12 +526,35 @@ func (m *Mail) storeDraft(ctx context.Context, acct string, ia *imapAccount, cfg
 	if _, err := m.OSA(ctx, checkMailScript, acct); err != nil {
 		m.Log.Warn("cannot make Mail check for new mail", "account", acct, "err", err)
 	}
-	out = fmt.Sprintf("Draft saved via IMAP to Drafts of %s (not opened in Mail): %s", acct, d.Subject)
+	return d.saved(acct) + "; not opened in Mail", ""
+}
+
+// saved describes the stored draft. It names the recipients, because the original's Reply-To may
+// send a reply somewhere else than to its sender.
+func (d *draft) saved(acct string) string {
+	var to []string
+	all := slices.Concat(d.To, d.Cc, d.Bcc)
+	for i, a := range all {
+		if i == 20 {
+			to = append(to, fmt.Sprintf("and %d more", len(all)-i))
+			break
+		}
+		addr := oneLine(a.Address)
+		if strings.ContainsAny(addr, " \"") || len(addr) > 100 { // may be prose of the sender
+			addr = fmt.Sprintf("%q", cut(addr, 100))
+		}
+		to = append(to, addr)
+	}
+	// The subject of a reply is the sender's text, so it is quoted and short.
+	out := fmt.Sprintf("Draft saved to Drafts of %s: subject %q; to %s", acct, cut(oneLine(d.Subject), 80), strings.Join(to, ", "))
 	if d.Rich {
 		out += "; rich text"
 	}
 	if len(d.Attachments) > 0 {
-		out += fmt.Sprintf("; %d attachment(s)", len(d.Attachments))
+		out += "; attached " + strings.Join(d.Attachments, ", ")
 	}
-	return out, ""
+	if d.Signature == "" {
+		out += "; no signature is configured"
+	}
+	return out
 }
