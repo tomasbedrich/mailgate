@@ -336,7 +336,7 @@ func osa(ctx context.Context, script string, args ...string) (string, error) {
 	return strings.TrimRight(string(out), "\n"), nil
 }
 
-// ponytail: cached for the life of the process; restart the agent after adding or renaming an account.
+// Cached for the life of the process; restart the agent after adding or renaming an account.
 func (m *Mail) accountNames(ctx context.Context) (map[string]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

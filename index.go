@@ -65,7 +65,7 @@ func (x *Index) Run(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// ponytail: messages are indexed once; a message whose body is downloaded later keeps the partial text.
+// Messages are indexed once; a message whose body is downloaded later keeps the partial text.
 func (x *Index) Update(ctx context.Context) error {
 	start := time.Now()
 	db, err := x.open()

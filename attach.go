@@ -148,7 +148,7 @@ func collectAttachments(h textproto.MIMEHeader, body io.Reader, part string, out
 }
 
 // emlxPath finds the message file under its account's directory.
-// ponytail: walks the account's mail directory on every call; store paths in the body index if it gets slow.
+// It walks the account's mail directory on every call; store paths in the body index if it gets slow.
 func (m *Mail) emlxPath(ctx context.Context, id int64) (string, error) {
 	box, err := m.mailboxURL(ctx, id)
 	if err != nil {
