@@ -584,7 +584,7 @@ func (m *Mail) Get(ctx context.Context, in GetIn) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out, err := m.getFile(ctx, id, acct, in.Offset)
+	out, err := m.getFile(ctx, id, acct, box, in.Offset)
 	if err == nil {
 		return out, nil
 	}
@@ -598,7 +598,7 @@ func (m *Mail) Get(ctx context.Context, in GetIn) (string, error) {
 }
 
 // getFile renders a message from its .emlx file.
-func (m *Mail) getFile(ctx context.Context, id int64, acct string, offset int) (string, error) {
+func (m *Mail) getFile(ctx context.Context, id int64, acct, box string, offset int) (string, error) {
 	p, err := m.emlxPath(ctx, id)
 	if err != nil {
 		return "", err
@@ -608,14 +608,21 @@ func (m *Mail) getFile(ctx context.Context, id int64, acct string, offset int) (
 		return "", err
 	}
 	v := messageView{Raw: raw, Offset: offset}
-	if strings.HasSuffix(p, ".partial.emlx") {
-		msg, err := parseMessage(raw)
-		if err != nil {
-			return "", err
-		}
-		if sanitize(readBody(textproto.MIMEHeader(msg.Header), msg.Body, 0).text) == "" {
+	msg, err := parseMessage(raw)
+	if err != nil {
+		return "", err
+	}
+	if sanitize(readBody(textproto.MIMEHeader(msg.Header), msg.Body, 0).text) == "" {
+		if strings.HasSuffix(p, ".partial.emlx") {
 			return "", errors.New("the body is not downloaded")
 		}
+		// Mail can show more, such as an encrypted message.
+		out, err := m.OSA(ctx, getMessageScript, acct, box, strconv.FormatInt(id, 10))
+		if err != nil {
+			m.Log.Warn("cannot ask Mail for the text", "id", id, "err", err)
+		}
+		_, v.Body, _ = strings.Cut(out, "\n\n")
+		v.Body = strings.TrimSpace(v.Body)
 	}
 	if v.Attachments, err = emlxAttachments(p); err != nil {
 		return "", err
@@ -647,7 +654,7 @@ func (m *Mail) Attachment(ctx context.Context, in AttachmentIn) (attachment, err
 	return pickAttachment(as, in.ID, in.N)
 }
 
-var reFormatting = regexp.MustCompile(`(?i)<(b|strong|i|em|u|s|ul|ol|li|a|h[1-6]|blockquote|table|font|span\s[^>]*style)\b`)
+var reFormatting = regexp.MustCompile(`(?i)<(b|strong|i|em|u|s|ul|ol|li|a|h[1-6]|blockquote|table|font|sup|sub|del|strike|mark|code|pre|small|span\s[^>]*style)\b`)
 
 // draftArgs returns the rich text menu titles to look for (none when the HTML has no formatting)
 // and the plain text of the HTML.
@@ -660,11 +667,23 @@ func draftArgs(body string) (titles, plain string) {
 
 // private are directories with keys, passwords and mail. mailgate may run outside the agent's
 // sandbox, so it must not hand the agent files from them through a draft.
-var private = regexp.MustCompile(`(?i)/(\.(ssh|gnupg|aws|azure|kube|docker|config|opgate|password-store|claude[^/]*)|` +
-	`Library/(Keychains|Mail|Messages|Cookies|Safari|Application Support))/|/\.(env[^/]*|netrc|npmrc|pgpass|git-credentials)$`)
+var private = regexp.MustCompile(`(?i)/(\.(ssh|gnupg|aws|azure|kube|docker|config|opgate|password-store|claude[^/]*|codex|cargo|git)|` +
+	`Library/(Keychains|Mail|Messages|Cookies|Safari|Application Support|Containers|Group Containers))/|` +
+	`/(\.(env[^/]*|netrc|npmrc|pypirc|pgpass|git-credentials|claude\.json|vault-token|[a-z]+_history))$`)
+
+// notPrivate are places inside private ones where agents and Mail keep ordinary files.
+var notPrivate = regexp.MustCompile(`(?i)/\.claude[^/]*/(projects/[^/]+/[^/]+/tool-results|worktrees)/|/Library/Containers/com\.apple\.mail/Data/Library/Mail Downloads/`)
+
+func isPrivate(path string) bool {
+	return private.MatchString(notPrivate.ReplaceAllString(path, "/"))
+}
 
 func checkFiles(paths []string) error {
 	for _, p := range paths {
+		// A line break would make two paths of it in the AppleScript.
+		if strings.ContainsFunc(p, unicode.IsControl) || strings.ContainsAny(p, "\u2028\u2029") {
+			return fmt.Errorf("attachment path has a control character: %q", p)
+		}
 		if !filepath.IsAbs(p) {
 			return fmt.Errorf("attachment path must be absolute: %s", p)
 		}
@@ -679,7 +698,7 @@ func checkFiles(paths []string) error {
 		if err != nil {
 			return err
 		}
-		if private.MatchString(filepath.Clean(p)) || private.MatchString(real) {
+		if isPrivate(filepath.Clean(p)) || isPrivate(real) {
 			return fmt.Errorf("attachment is in a private place, the user has to attach it: %s", p)
 		}
 	}

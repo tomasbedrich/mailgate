@@ -138,7 +138,7 @@ func newServer(m source, md mode, log *slog.Logger) *mcp.Server {
 // mode is what differs for the agent between Apple Mail and IMAP.
 type mode struct {
 	search, attachment, draft string // parts of the tool descriptions
-	readable bool // return attachments as text and images, not as files
+	readable                  bool   // return attachments as text and images, not as files
 }
 
 var (

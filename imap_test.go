@@ -71,7 +71,7 @@ func fakeIMAP(t *testing.T) (*IMAP, backend.User, *countingBackend) {
 	srv.ErrorLog = slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
 	go srv.Serve(l)
 	old := connect
-	connect = client.Dial
+	connect = func(d client.Dialer, addr string) (*client.Client, error) { return client.DialWithDialer(d, addr) }
 	t.Cleanup(func() { connect = old; srv.Close() })
 
 	path := filepath.Join(t.TempDir(), "config.json")
@@ -234,6 +234,75 @@ func TestIMAPDropped(t *testing.T) {
 	}
 }
 
+// A server may refuse a search, lock a mailbox, have a badly encoded name, or stall after its greeting.
+func TestIMAPOddServer(t *testing.T) {
+	serve := func(answer func(tag, line string) string) *IMAP {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					fmt.Fprint(c, "* OK ready\r\n")
+					for in := bufio.NewScanner(c); in.Scan(); {
+						tag, line, _ := strings.Cut(in.Text(), " ")
+						fmt.Fprint(c, answer(tag, line))
+					}
+				}()
+			}
+		}()
+		s, _, _ := fakeIMAP(t)
+		s.Config = filepath.Join(t.TempDir(), "config.json")
+		writeJSON(s.Config, config{IMAP: map[string]imapAccount{"x": {Host: l.Addr().String(), User: "me@x.cz"}}})
+		return s
+	}
+	odd := serve(func(tag, line string) string {
+		ok := tag + " OK done\r\n"
+		switch {
+		case strings.HasPrefix(line, "CAPABILITY"):
+			return "* CAPABILITY IMAP4rev1\r\n" + ok
+		case strings.HasPrefix(line, "LIST"):
+			return "* LIST () \"/\" INBOX\r\n* LIST () \"/\" \"R&D\"\r\n* LIST () \"/\" locked\r\n" + ok
+		case strings.HasPrefix(line, "EXAMINE") && strings.Contains(line, "locked"):
+			return tag + " NO [INUSE] locked\r\n"
+		case strings.HasPrefix(line, "EXAMINE"):
+			return "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n" + ok
+		case strings.Contains(line, "TEXT"):
+			return tag + " NO too hard\r\n"
+		case strings.HasPrefix(line, "UID SEARCH"):
+			return "* SEARCH 1\r\n" + ok
+		case strings.HasPrefix(line, "UID FETCH"):
+			return "* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"10-Nov-2026 12:00:00 +0100\" ENVELOPE (NIL \"Kun\" NIL NIL NIL NIL NIL NIL NIL NIL))\r\n" + ok
+		}
+		return ok
+	})
+	out, err := odd.Find(context.Background(), FindIn{Query: "kun"})
+	if err != nil || ids(out) != "x:1:1:INBOX" || !strings.Contains(out, "too hard") || !strings.Contains(out, "locked cannot be opened") {
+		t.Errorf("%s, %v", out, err)
+	}
+	if _, err := odd.Find(context.Background(), FindIn{Mailbox: "locked"}); err == nil {
+		t.Error("locked mailbox: want error")
+	}
+	if _, err := odd.Find(context.Background(), FindIn{Offset: 1<<63 - 1}); err != nil {
+		t.Errorf("huge offset: %v", err)
+	}
+
+	old := dialTimeout
+	dialTimeout = 200 * time.Millisecond
+	defer func() { dialTimeout = old }()
+	start := time.Now()
+	if _, err := serve(func(string, string) string { return "" }).Find(context.Background(), FindIn{}); err == nil || time.Since(start) > 5*time.Second {
+		t.Errorf("stalled: %v after %s", err, time.Since(start))
+	}
+}
+
 func dropOn(c net.Conn, drop string) {
 	defer c.Close()
 	fmt.Fprint(c, "* OK [CAPABILITY IMAP4rev1] ready\r\n")
@@ -348,18 +417,18 @@ func TestWizard(t *testing.T) {
 	stored := map[string]string{}
 	secrets := []string{"wrong", "tajné"}
 	w := &wizard{
-		in:  bufio.NewReader(strings.NewReader("nesmysl\njan@firma.cz\nPráce\nJan Novák\n\ny\nx@outlook.com\nn\nJan\n")),
+		in:  bufio.NewReader(strings.NewReader("nesmysl\njan@firma.cz\nPráce\nJan Novák\n\nDrafts\nRozepsáno\ny\nx@outlook.com\nn\nJan\n")),
 		out: &out,
 		secret: func() (string, error) {
 			s := secrets[0]
 			secrets = secrets[1:]
 			return s, nil
 		},
-		check: func(ia *imapAccount) (string, error) {
+		check: func(ia *imapAccount) (string, []string, error) {
 			if ia.pass == "wrong" {
-				return "", loginError{errors.New("no")}
+				return "", nil, loginError{errors.New("no")}
 			}
-			return "drafts", nil
+			return "", []string{"Rozepsáno"}, nil
 		},
 		store: func(a, p string) error { stored[a] = p; return nil },
 		mx: func(d string) ([]*net.MX, error) {
@@ -371,7 +440,7 @@ func TestWizard(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	ia := cfg.IMAP["Práce"]
-	if len(cfg.IMAP) != 1 || ia.Host != "imap.seznam.cz" || ia.User != "jan@firma.cz" || ia.Name != "Jan Novák" || stored["Práce"] != "tajné" || cfg.Signature != "Jan" {
+	if len(cfg.IMAP) != 1 || ia.Host != "imap.seznam.cz" || ia.Drafts != "Rozepsáno" || ia.User != "jan@firma.cz" || ia.Name != "Jan Novák" || stored["Práce"] != "tajné" || cfg.Signature != "Jan" {
 		t.Errorf("config %+v, stored %v\n%s", cfg, stored, out.String())
 	}
 	b, _ := json.Marshal(cfg)
@@ -388,12 +457,12 @@ func TestWizardChanges(t *testing.T) {
 		in:     bufio.NewReader(strings.NewReader("JAN@firma.cz\n\nbad.host\nimap.firma.cz\ny\nb@firma.cz\n\n\n\ny\n\n-\n")),
 		out:    &out,
 		secret: func() (string, error) { return "p", nil },
-		check: func(ia *imapAccount) (string, error) {
+		check: func(ia *imapAccount) (string, []string, error) {
 			err := checks[0]
 			if len(checks) > 1 {
 				checks = checks[1:]
 			}
-			return "Drafts", err
+			return "Drafts", nil, err
 		},
 		store: func(a, p string) error {
 			if stores++; stores == 1 {

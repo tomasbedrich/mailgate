@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ const (
 	maxDepth    = 10      // nested MIME parts
 	maxParts    = 1000    // parts of one multipart
 	maxReadBody = 8 << 20 // bytes of one text part
+	maxShown    = 2 << 20 // bytes of text in all pages together
 )
 
 // source is where the mail comes from: Apple Mail's files on this Mac, or IMAP servers directly.
@@ -62,7 +64,7 @@ func (in FindIn) page() (limit, offset int) {
 	if limit <= 0 {
 		limit = 20
 	}
-	return min(limit, 200), max(in.Offset, 0)
+	return min(limit, 200), min(max(in.Offset, 0), 1000000)
 }
 
 // days parses Since and Before; a day that is not given is the zero time.
@@ -128,23 +130,50 @@ func parseMessage(raw []byte) (*mail.Message, error) {
 	return msg, nil
 }
 
-var reBoundary = regexp.MustCompile(`(?i)\bboundary\s*=\s*(?:"([^"]+)"|([^\s;"]+))`)
+var (
+	reParam     = regexp.MustCompile(`(?i)[;\s](boundary|filename|name)\s*=\s*(?:"([^"]*)"|([^;"]+))`)
+	reMediaType = regexp.MustCompile(`^[a-z0-9.+-]{1,60}/[a-z0-9.+_-]{1,100}$`)
+)
+
+// looseParams reads the parameters mailgate needs from a header the standard library rejects.
+func looseParams(v string) map[string]string {
+	params := map[string]string{}
+	for _, m := range reParam.FindAllStringSubmatch(v, -1) {
+		val := m[2] + strings.TrimSpace(m[3])
+		if f := strings.Fields(val); strings.EqualFold(m[1], "boundary") && m[2] == "" && len(f) > 0 {
+			val = f[0]
+		}
+		params[strings.ToLower(m[1])] = val
+	}
+	return params
+}
+
+// disposition returns the Content-Disposition and the file name of a part, "" when it has none.
+func disposition(h textproto.MIMEHeader, params map[string]string) (disp, name string) {
+	v := h.Get("Content-Disposition")
+	disp, dparams, err := mime.ParseMediaType(v)
+	if err != nil {
+		disp, _, _ = strings.Cut(v, ";")
+		disp, dparams = strings.ToLower(strings.TrimSpace(disp)), looseParams(v)
+	}
+	return disp, decodeHeader(cmp.Or(dparams["filename"], params["name"]))
+}
 
 // mediaType reads a Content-Type also when its parameters are malformed, as mail clients do.
 func mediaType(h textproto.MIMEHeader, def string) (string, map[string]string) {
 	v := h.Get("Content-Type")
 	mt, params, err := mime.ParseMediaType(v)
-	if err == nil {
-		return mt, params
+	if err != nil {
+		params = looseParams(v)
+		mt, _, _ = strings.Cut(strings.TrimSpace(v), ";")
+		if f := strings.Fields(strings.ToLower(mt)); len(f) > 0 {
+			mt = f[0]
+		}
 	}
-	params = map[string]string{}
-	if mt, _, _ = strings.Cut(v, ";"); !strings.Contains(mt, "/") {
-		return def, params
+	if !reMediaType.MatchString(mt) { // it is shown outside the fence, so nothing else may pass
+		mt = def
 	}
-	if m := reBoundary.FindStringSubmatch(v); m != nil {
-		params["boundary"] = m[1] + m[2]
-	}
-	return strings.ToLower(strings.TrimSpace(mt)), params
+	return mt, params
 }
 
 // messageView is a message to render for get_message.
@@ -154,6 +183,7 @@ type messageView struct {
 	Thread      []row
 	AuthServer  string // the server id trusted in Authentication-Results
 	Offset      int
+	Body        string // text to show instead of what mailgate reads, which was nothing
 }
 
 // render returns the message fenced as untrusted, with mailgate's own findings before the fence.
@@ -163,9 +193,15 @@ func (v messageView) render() (string, error) {
 		return "", err
 	}
 	body := readBody(textproto.MIMEHeader(msg.Header), msg.Body, 0)
+	if v.Body != "" {
+		body = bodyText{text: v.Body}
+	}
+	cutOff := len(body.text) > maxShown
+	if cutOff {
+		body.text = strings.ToValidUTF8(body.text[:maxShown], "")
+	}
 
-	var head []string
-	names := ""
+	var head, names []string
 	for _, k := range []string{"From", "Reply-To", "To", "Cc", "Date", "Subject"} {
 		if s := decodeHeader(msg.Header.Get(k)); s != "" {
 			if as := parseList(msg.Header.Get(k)); k == "From" && len(as) == 1 {
@@ -173,21 +209,28 @@ func (v messageView) render() (string, error) {
 			}
 			head = append(head, k+": "+oneLine(s))
 			if k == "From" || k == "Subject" {
-				names += s + "\n"
+				names = append(names, s)
 			}
 		}
 	}
 	if l := attachmentList(v.Attachments); l != "" {
 		head = append(head, "", l)
-		for _, a := range v.Attachments {
-			names += a.Name + "\n"
+		for _, a := range v.Attachments[:min(len(v.Attachments), maxListed)] {
+			names = append(names, a.Name)
 		}
 	}
 	if len(v.Thread) > 1 {
 		head = append(head, "", "Conversation, newest first:", rowLines(v.Thread))
 	}
-	out := warning(slices.Concat(senderSuspicions(msg.Header), suspicions(names+"\n"+body.text), body.links)) +
+	out := warning(slices.Concat(senderSuspicions(msg.Header), suspicions(strings.Join(names, "\n")+"\n"+body.text))) +
 		senderCheck(msg.Header, v.AuthServer) + "\n"
+	slices.Sort(body.links)
+	if links := slices.Compact(body.links); len(links) > 0 {
+		out += "Note: " + strings.Join(links[:min(len(links), maxNotes)], "; ") + ".\n"
+	}
+	if body.broken || cutOff {
+		out += "A part of this message is malformed or too long and is not shown.\n"
+	}
 	if body.emptyHTML {
 		out += "The formatted version of this message shows no text, perhaps only images; this is its plain-text version.\n"
 	}
@@ -233,8 +276,8 @@ func decodeText(mt string, params map[string]string, body io.Reader, limit int64
 }
 
 func isAttachment(h textproto.MIMEHeader, params map[string]string) bool {
-	disp, dparams, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
-	return disp == "attachment" || dparams["filename"] != "" || params["name"] != ""
+	disp, name := disposition(h, params)
+	return disp == "attachment" || name != ""
 }
 
 // bodyText is the text a message shows.
@@ -243,6 +286,7 @@ type bodyText struct {
 	rich      bool     // from HTML
 	links     []string // findings about links
 	emptyHTML bool     // there is HTML, but only the plain alternative has text
+	broken    bool     // a multipart ended with an error
 }
 
 // readBody returns the text a message shows: HTML when there is any, as Mail does, with the link
@@ -257,12 +301,15 @@ func readBody(h textproto.MIMEHeader, body io.Reader, depth int) (out bodyText) 
 	case strings.HasPrefix(mt, "multipart/"):
 		mr := multipart.NewReader(body, params["boundary"])
 		var texts []string
+		broken := false
 		for range maxParts {
 			p, err := mr.NextRawPart()
 			if err != nil {
+				broken = broken || !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)
 				break
 			}
 			t := readBody(p.Header, p, depth+1)
+			broken = broken || t.broken
 			empty := strings.TrimSpace(t.text) == ""
 			switch {
 			case mt != "multipart/alternative":
@@ -280,6 +327,7 @@ func readBody(h textproto.MIMEHeader, body io.Reader, depth int) (out bodyText) 
 		if texts != nil {
 			out.text = strings.Join(texts, "\n\n")
 		}
+		out.broken = out.broken || broken
 	case mt == "message/rfc822":
 		msg, err := mail.ReadMessage(body)
 		if err != nil {
@@ -293,7 +341,7 @@ func readBody(h textproto.MIMEHeader, body io.Reader, depth int) (out bodyText) 
 		}
 		out = readBody(textproto.MIMEHeader(msg.Header), msg.Body, depth+1)
 		out.text = strings.Join(head, "\n") + "\n\n" + out.text
-	case isAttachment(h, params):
+	case isAttachment(h, params) && (depth > 0 || !strings.HasPrefix(mt, "text/")):
 	case mt == "text/plain":
 		out.text = decodeText(mt, params, body, maxReadBody)
 	case mt == "text/html":

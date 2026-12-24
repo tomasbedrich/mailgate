@@ -21,6 +21,8 @@ import (
 
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
+	"github.com/emersion/go-imap/commands"
+	"github.com/emersion/go-imap/responses"
 )
 
 const (
@@ -35,9 +37,24 @@ const (
 
 func init() { imap.CharsetReader = wordDecoder.CharsetReader }
 
-// connect opens the connection to an IMAP server; tests replace it.
-var connect = func(addr string) (*client.Client, error) {
-	return client.DialWithDialerTLS(&net.Dialer{Timeout: 30 * time.Second}, addr, nil)
+// Tests replace these.
+var (
+	dialTimeout = 30 * time.Second
+	connect     = func(d client.Dialer, addr string) (*client.Client, error) {
+		return client.DialWithDialerTLS(d, addr, nil)
+	}
+)
+
+// limitedDialer closes the connection unless stopped in time: the library's own limit does not
+// cover the command it sends to a server whose greeting lists no capabilities.
+type limitedDialer struct{ timer *time.Timer }
+
+func (d *limitedDialer) Dial(network, addr string) (net.Conn, error) {
+	c, err := net.DialTimeout(network, addr, dialTimeout)
+	if err == nil {
+		d.timer = time.AfterFunc(dialTimeout, func() { c.Close() })
+	}
+	return c, err
 }
 
 type loginError struct{ err error }
@@ -51,7 +68,11 @@ func dialIMAP(ia *imapAccount) (*client.Client, error) {
 	if _, _, err := net.SplitHostPort(addr); err != nil {
 		addr = net.JoinHostPort(addr, "993")
 	}
-	c, err := connect(addr)
+	d := &limitedDialer{}
+	c, err := connect(d, addr)
+	if d.timer != nil {
+		d.timer.Stop()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -102,17 +123,24 @@ func wait[T any](c *client.Client, f func() (T, error)) (T, error) {
 }
 
 func listIMAP(c *client.Client) ([]*imap.MailboxInfo, error) {
-	ch := make(chan *imap.MailboxInfo, 20)
-	done := make(chan error, 1)
-	go func() { done <- c.List("", "*", ch) }()
 	var out []*imap.MailboxInfo
-	for b := range ch {
-		if !slices.Contains(b.Attributes, imap.NoSelectAttr) && !slices.Contains(b.Attributes, "\\NonExistent") {
+	// The library's List gives up on the first name it cannot decode, this skips it.
+	status, err := c.Execute(&commands.List{Mailbox: "*"}, responses.HandlerFunc(func(resp imap.Resp) error {
+		name, fields, ok := imap.ParseNamedResp(resp)
+		if !ok || name != "LIST" {
+			return responses.ErrUnhandled
+		}
+		b := &imap.MailboxInfo{}
+		if b.Parse(fields) == nil && !slices.Contains(b.Attributes, imap.NoSelectAttr) && !slices.Contains(b.Attributes, "\\NonExistent") {
 			out = append(out, b)
 		}
+		return nil
+	}))
+	if err == nil {
+		err = status.Err()
 	}
 	slices.SortFunc(out, func(a, b *imap.MailboxInfo) int { return cmp.Compare(a.Name, b.Name) })
-	return out, <-done
+	return out, err
 }
 
 // special returns the mailbox with a special-use attribute, or else one with a usual name: iCloud
@@ -153,7 +181,10 @@ func saveDraft(c *client.Client, ia *imapAccount, msg []byte) error {
 	_, err := wait(c, func() (any, error) {
 		return nil, c.Append(drafts, []string{imap.DraftFlag, imap.SeenFlag}, time.Now(), bytes.NewReader(msg))
 	})
-	return err
+	if err != nil {
+		return fmt.Errorf("the server did not store it, check that the mailbox %q exists: %w", drafts, err)
+	}
+	return nil
 }
 
 // IMAP reads mail directly from the servers of the accounts in the config, without Apple Mail.
@@ -234,6 +265,9 @@ func (s *IMAP) do(ctx context.Context, name string, ia imapAccount, f func(*sess
 	c := ses.c
 	stop := context.AfterFunc(ctx, func() { c.Terminate() })
 	err := f(ses, c)
+	if err != nil && closed(c) {
+		err = fmt.Errorf("the connection was lost or the server did not answer in time: %w", err)
+	}
 	if !stop() || err != nil || closed(c) {
 		c.Terminate()
 		ses.c = nil
@@ -375,27 +409,38 @@ func (s *IMAP) Find(ctx context.Context, in FindIn) (string, error) {
 				if err != nil {
 					return err
 				}
+				mu.Lock()
+				opened = opened || len(boxes) > 0
+				mu.Unlock()
 				found, err := s.search(c, name, boxes, search{crit, in, n, keep})
 				mu.Lock()
-				defer mu.Unlock()
 				rows = append(rows, found...)
-				opened = opened || len(boxes) > 0
+				mu.Unlock()
 				return err
 			})
 		})
 	}
 	failed := collect(in.criteria(true), offset+limit+1, nil)
-	if len(failed) == len(cfg.IMAP) {
+	if !opened {
+		if len(failed) < len(cfg.IMAP) {
+			failed = append(failed, fmt.Sprintf("no mailbox contains %q in its name, see list_mailboxes", in.Mailbox))
+		}
 		return "", errors.New(strings.Join(failed, "\n"))
 	}
-	if !opened {
-		return "", fmt.Errorf("no mailbox contains %q in its name, see list_mailboxes", in.Mailbox)
-	}
 	var notes []string
+	last := failed
 	if len(rows) == 0 && in.Query+in.From+in.To+in.Subject != "" {
-		failed = collect(in.criteria(false), scanNewest, in.matches)
-		notes = append(notes, fmt.Sprintf("The servers found nothing, so the subjects and people of the newest %d messages in each mailbox "+
+		last = collect(in.criteria(false), scanNewest, in.matches)
+		for _, f := range last {
+			if !slices.Contains(failed, f) {
+				failed = append(failed, f)
+			}
+		}
+		notes = append(notes, fmt.Sprintf("The servers' search gave nothing, so the subjects and people of the newest %d messages in each mailbox "+
 			"were compared without diacritics. Bodies were not: try the words with their exact diacritics.", scanNewest))
+	}
+	if len(rows) == 0 && len(last) == len(cfg.IMAP) {
+		return "", errors.New(strings.Join(failed, "\n"))
 	}
 	newest(rows)
 	rows = rows[min(offset, len(rows)):]
@@ -429,17 +474,18 @@ type search struct {
 	keep func(*imap.Envelope) bool
 }
 
-// search returns the newest matching messages of each mailbox.
+// search returns the newest matching messages of each mailbox, with an error also those it found.
 func (s *IMAP) search(c *client.Client, acct string, boxes []string, q search) ([]row, error) {
 	since, before, _ := q.in.days()
 	var out []row
+	var skipped error
 	for _, box := range boxes {
 		st, err := c.Select(box, true)
 		if err != nil {
 			if closed(c) {
-				return nil, err
+				return out, err
 			}
-			s.Log.Warn("cannot open mailbox", "account", acct, "mailbox", box, "err", err)
+			skipped = errors.Join(skipped, fmt.Errorf("mailbox %s cannot be opened: %w", box, err))
 			continue
 		}
 		if st.Messages == 0 {
@@ -447,7 +493,7 @@ func (s *IMAP) search(c *client.Client, acct string, boxes []string, q search) (
 		}
 		uids, err := wait(c, func() ([]uint32, error) { return c.UidSearch(q.crit) })
 		if err != nil {
-			return nil, fmt.Errorf("search in %s: %w", box, err)
+			return out, fmt.Errorf("search in %s: %w", box, err)
 		}
 		slices.Sort(uids)
 		uids = uids[max(0, len(uids)-max(dateWindow, q.n)):]
@@ -461,7 +507,7 @@ func (s *IMAP) search(c *client.Client, acct string, boxes []string, q search) (
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		uids = slices.SortedFunc(maps.Keys(dates), func(a, b uint32) int { return cmp.Or(dates[b].Compare(dates[a]), cmp.Compare(b, a)) })
 		err = fetchIMAP(c, uids[:min(len(uids), q.n)], []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope, imap.FetchFlags}, func(m *imap.Message) error {
@@ -472,10 +518,10 @@ func (s *IMAP) search(c *client.Client, acct string, boxes []string, q search) (
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 	}
-	return out, nil
+	return out, skipped
 }
 
 func fetchIMAP(c *client.Client, uids []uint32, items []imap.FetchItem, f func(*imap.Message) error) error {

@@ -339,6 +339,18 @@ func TestCheckFiles(t *testing.T) {
 	link := filepath.Join(dir, "link.pdf")
 	os.Symlink(key, link)
 	env := filepath.Join(dir, ".env.local")
+	for p, want := range map[string]bool{
+		"/u/.claude-prusa/projects/p/s/tool-results/x.pdf": false, "/u/repo/.claude/worktrees/w/x.pdf": false,
+		"/u/.claude/worktrees/w/.ssh/x": true, "/u/.claude/projects/p/s.jsonl": true, "/u/.claude.json": true,
+		"/u/.zsh_history": true, "/u/r/.git/config": true, "/u/Documents/x.pdf": false,
+		"/u/Library/Mobile Documents/x.pdf": false, "/u/Library/Containers/a/x": true,
+	} {
+		if isPrivate(p) != want {
+			t.Errorf("isPrivate(%s) != %v", p, want)
+		}
+	}
+	split := filepath.Join(dir, "a\nb")
+	os.WriteFile(split, nil, 0o600)
 	os.WriteFile(env, nil, 0o600)
 	fine := filepath.Join(dir, ".t3", "a.env")
 	os.Mkdir(filepath.Dir(fine), 0o700)
@@ -346,7 +358,7 @@ func TestCheckFiles(t *testing.T) {
 	if err := checkFiles([]string{fine}); err != nil {
 		t.Error(err)
 	}
-	for _, bad := range []string{"a.pdf", filepath.Dir(f), f + "x", key, link, env} {
+	for _, bad := range []string{"a.pdf", filepath.Dir(f), f + "x", key, link, env, split} {
 		if checkFiles([]string{bad}) == nil {
 			t.Errorf("%s: want error", bad)
 		}

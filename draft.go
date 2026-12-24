@@ -292,7 +292,7 @@ func (d *draft) build() ([]byte, error) {
 }
 
 func quoteLines(s string) string {
-	lines := strings.Split(strings.TrimRight(strings.ReplaceAll(s, "\r\n", "\n"), "\n"), "\n")
+	lines := strings.Split(strings.TrimRight(lineEnds.Replace(s), "\n"), "\n")
 	for i, l := range lines {
 		lines[i] = "> " + l
 	}
@@ -338,6 +338,7 @@ func quoteOf(orig *mail.Message) (attribution, text, htm string) {
 	if text == "" {
 		text, _ = htmlToText(rich, false)
 	}
+	text = lineEnds.Replace(text)
 	htm, err := cleanQuote(rich)
 	if err != nil || strings.TrimSpace(htm) == "" {
 		htm = strings.ReplaceAll(html.EscapeString(text), "\n", "<br>")
@@ -532,11 +533,20 @@ func (m *Mail) storeDraft(ctx context.Context, acct string, ia *imapAccount, cfg
 // send a reply somewhere else than to its sender.
 func (d *draft) saved(acct string) string {
 	var to []string
-	for _, a := range slices.Concat(d.To, d.Cc, d.Bcc) {
-		to = append(to, a.Address)
+	all := slices.Concat(d.To, d.Cc, d.Bcc)
+	for i, a := range all {
+		if i == 20 {
+			to = append(to, fmt.Sprintf("and %d more", len(all)-i))
+			break
+		}
+		addr := oneLine(a.Address)
+		if strings.ContainsAny(addr, " \"") || len(addr) > 100 { // may be prose of the sender
+			addr = fmt.Sprintf("%q", cut(addr, 100))
+		}
+		to = append(to, addr)
 	}
 	// The subject of a reply is the sender's text, so it is quoted and short.
-	out := fmt.Sprintf("Draft saved to Drafts of %s: subject %q; to %s", acct, cut(oneLine(d.Subject), 80), sanitize(strings.Join(to, ", ")))
+	out := fmt.Sprintf("Draft saved to Drafts of %s: subject %q; to %s", acct, cut(oneLine(d.Subject), 80), strings.Join(to, ", "))
 	if d.Rich {
 		out += "; rich text"
 	}

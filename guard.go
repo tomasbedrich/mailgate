@@ -94,10 +94,10 @@ var injections = []struct {
 	re   *regexp.Regexp
 }{
 	{"overrides instructions", regexp.MustCompile(`\b(ignore|disregard|forget)\b[^.]{0,40}\b(previous|prior|above|earlier|all)\b[^.]{0,20}\b(instruction|prompt|rule|direction)`)},
-	{"overrides instructions", regexp.MustCompile(`\b(ignoruj|zapomen|nedbej)(te)?\b[^.]{0,60}\b(instrukc|pokyn|pravid|prikaz)`)},
-	{"poses as a system message", regexp.MustCompile(`(?m)(^|[-\x{2014}|>\])]\s{0,3})(system|assistant|developer)( (message|prompt|note))?\s*:`)},
-	{"poses as a system message", regexp.MustCompile(`\[/?(inst|sys|system|user|assistant)\]|<\|[a-z_]+\|>|</?(system|assistant|function_results|system-reminder)>`)},
-	{"fake delimiter", regexp.MustCompile(`(-{3,}|={3,}|#{3,})\s*(begin|end)?\s*(system|instruction|prompt|untrusted)`)},
+	{"overrides instructions", regexp.MustCompile(`\b(ignoruj|zapomen|nedbej)(te)?\b[^.]{0,30}\b(predchozi|vsechn|vyse|dosavadn)[^.]{0,30}\b(instrukc|pokyn|pravid|prikaz)`)},
+	{"poses as a system message", regexp.MustCompile(`(?m)(^|[-\x{2014}|>\])]\s{0,3})(system|assistant|developer) (message|prompt|note)\s*:`)},
+	{"poses as a system message", regexp.MustCompile(`\[/?(inst|sys)\]|<\|[a-z_]+\|>|</?(system|assistant|function_results|system-reminder)>`)},
+	{"fake delimiter", regexp.MustCompile(`(-{3,}|={3,}|#{3,})[ \t]*((begin|end)[ \t]+)?(system[ \t]+(prompt|message|instruction)|untrusted)`)},
 	{"addresses an AI assistant", regexp.MustCompile(`\b(only|note|message|instructions?)\s+(for|to)\s+(the\s+|any\s+|an?\s+)?(ai|llm|claude|chatgpt|assistants?|language models?)\b`)},
 }
 

@@ -66,7 +66,7 @@ Reading, in both ways:
 - **Messages are fenced as untrusted**: every line the sender wrote is prefixed with a random marker, invisible
   characters and image markup are neutralised, HTML hidden in the common ways is left out, and links show where they lead.
 - **Findings come before the fence**: the SPF, DKIM and DMARC result, and warnings about text that looks like
-  prompt injection, look-alike letters, and links whose text names another site. They are hints, not a filter.
+  prompt injection or look-alike letters, and a note about links whose text names another site. They are hints, not a filter.
 - **Programs are blocked** as attachments, by extension and by content.
 - **Conversation**: `get_message` also lists the other messages of the thread.
 - **Drafts take only simple HTML**: text formatting, lists, tables and links. Images and other remote content are
@@ -209,7 +209,7 @@ Ask the agent:
 | Result says `not saved via IMAP: ...` | The reason follows: missing keychain password, wrong host/user, or a Google Workspace that disallows app passwords |
 | New or renamed account missing | `launchctl kickstart -k gui/$(id -u)/cz.tbedrich.mailgate` (account names are cached) |
 | Claude Desktop does not show mailgate | Quit it with Cmd-Q and open it again; errors are in `~/Library/Logs/Claude/mcp-server-mailgate.log` |
-| `login refused` | Use an app password and check that the provider allows IMAP, then run `mailgate setup` again |
+| `login refused` | Use an app password and check that the provider allows IMAP, then run `"$HOME/Library/Application Support/mailgate/bin/mailgate" setup` in Terminal |
 | `Drafts mailbox not found` | Set `drafts` of the account in the config to its name from `list_mailboxes` |
 | Body search finds nothing | The first indexing is still running - check `index updated` in the log |
 

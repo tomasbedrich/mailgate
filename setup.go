@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/term"
@@ -60,7 +61,7 @@ type wizard struct {
 	in     *bufio.Reader
 	out    io.Writer
 	secret func() (string, error)
-	check  func(*imapAccount) (string, error) // logs in and returns the Drafts mailbox
+	check  func(*imapAccount) (drafts string, boxes []string, err error) // logs in and finds the Drafts mailbox
 	store  func(acct, pass string) error
 	mx     func(string) ([]*net.MX, error)
 }
@@ -150,7 +151,7 @@ func (w *wizard) addAccount(cfg *config) (bool, error) {
 		if strings.HasPrefix(ia.Host, google.host) {
 			ia.pass = strings.ReplaceAll(ia.pass, " ", "") // Google shows it in groups of four
 		}
-		drafts, err := w.check(&ia)
+		drafts, boxes, err := w.check(&ia)
 		if err != nil {
 			fmt.Fprintln(w.out, "It does not work:", err)
 			if !errors.As(err, &loginError{}) {
@@ -160,11 +161,15 @@ func (w *wizard) addAccount(cfg *config) (bool, error) {
 			}
 			continue
 		}
-		if drafts == "" {
-			if ia.Drafts, err = w.ask("Drafts mailbox not found. Its name on the server", "Drafts"); err != nil {
+		for drafts == "" {
+			fmt.Fprintf(w.out, "The mailbox for drafts was not found. The account has: %s\n", strings.Join(boxes, ", "))
+			if drafts, err = w.ask("Which one is for drafts", ""); err != nil {
 				return false, err
 			}
-			drafts = ia.Drafts
+			if !slices.Contains(boxes, drafts) {
+				drafts = ""
+			}
+			ia.Drafts = drafts
 		}
 		if err := w.store(name, ia.pass); err != nil {
 			fmt.Fprintln(w.out, err)
@@ -249,20 +254,24 @@ func setup(data, claude string) error {
 	return nil
 }
 
-func checkIMAP(ia *imapAccount) (string, error) {
+func checkIMAP(ia *imapAccount) (drafts string, names []string, err error) {
 	c, err := dialIMAP(ia)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer c.Logout()
 	boxes, err := listIMAP(c)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	if ia.Drafts != "" {
-		return ia.Drafts, nil
+	for _, b := range boxes {
+		names = append(names, b.Name)
 	}
-	return draftsOf(boxes), nil
+	if slices.Contains(names, ia.Drafts) {
+		return ia.Drafts, names, nil
+	}
+	ia.Drafts = ""
+	return draftsOf(boxes), names, nil
 }
 
 // storePassword saves the password to the login keychain. It goes through standard input, because

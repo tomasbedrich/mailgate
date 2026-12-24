@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"mime"
 	"mime/multipart"
 	"net/mail"
 	"net/textproto"
@@ -25,7 +24,8 @@ import (
 )
 
 const (
-	maxAttachment = 25 << 20
+	maxAttachment = 60 << 20
+	maxListed     = 50     // attachments named in a message
 	maxFileText   = 200000 // characters of a file returned as text
 )
 
@@ -99,7 +99,7 @@ func collectAttachments(h textproto.MIMEHeader, body io.Reader, part string, out
 	if depth > maxDepth {
 		return
 	}
-	mt, params := mediaType(h, "application/octet-stream")
+	mt, params := mediaType(h, "text/plain")
 	if strings.HasPrefix(mt, "multipart/") {
 		mr := multipart.NewReader(body, params["boundary"])
 		for i := 1; i <= maxParts; i++ {
@@ -116,17 +116,21 @@ func collectAttachments(h textproto.MIMEHeader, body io.Reader, part string, out
 		return
 	}
 	part = cmp.Or(part, "1")
-	disp, dparams, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
-	name := cmp.Or(dparams["filename"], params["name"])
-	name = decodeHeader(name)
-	if name == "" && mt == "message/rfc822" {
-		name = "message.eml"
-	}
-	if name == "" && disp == "attachment" {
-		name = "part " + part
-	}
+	disp, name := disposition(h, params)
 	if name == "" {
-		return
+		inline := mt == "text/plain" || mt == "text/html" || (strings.HasPrefix(mt, "image/") && h.Get("Content-Id") != "")
+		switch _, sub, _ := strings.Cut(mt, "/"); {
+		case mt == "message/rfc822":
+			name = "message.eml"
+		case mt == "text/calendar":
+			name = "invite.ics"
+		case inline && disp != "attachment":
+			return
+		case len(sub) <= 4: // pdf, png, ...
+			name = "part " + part + "." + sub
+		default:
+			name = "part " + part
+		}
 	}
 	data, _ := io.ReadAll(io.LimitReader(decodeTransfer(h, body), maxAttachment+1))
 	*out = append(*out, attachment{Name: filepath.Base(name), Type: mt, Part: part, Data: data, params: params})
@@ -169,7 +173,7 @@ func attachmentList(as []attachment) string {
 	}
 	lines := []string{"Attachments (read with get_attachment):"}
 	for i, a := range as {
-		if i == 50 {
+		if i == maxListed {
 			lines = append(lines, fmt.Sprintf("and %d more", len(as)-i))
 			break
 		}
@@ -263,7 +267,7 @@ func (a attachment) readable(ctx context.Context) (mcp.Content, error) {
 		})
 		text = string(out)
 	case a.Type == "text/html" || ext == ".html" || ext == ".htm":
-		text, _ = htmlToText(decodeText("text/html", a.params, bytes.NewReader(a.Data), maxAttachment), true)
+		text, _ = htmlToText(decodeText("text/html", a.params, bytes.NewReader(a.Data), maxReadBody), true)
 		err = nil
 	case a.Type == "message/rfc822" || ext == ".eml":
 		var msg *mail.Message
@@ -272,10 +276,13 @@ func (a attachment) readable(ctx context.Context) (mcp.Content, error) {
 		}
 	case strings.HasPrefix(a.Type, "text/") || strings.HasSuffix(a.Type, "json") || strings.HasSuffix(a.Type, "/xml") ||
 		slices.Contains([]string{".txt", ".csv", ".json", ".xml", ".md", ".ics", ".log"}, ext):
-		text, err = decodeText("text/plain", a.params, bytes.NewReader(a.Data), maxAttachment), nil
+		text, err = decodeText("text/plain", a.params, bytes.NewReader(a.Data), maxReadBody), nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the attachment: %w", err)
+	}
+	if len(text) > maxReadBody {
+		text = strings.ToValidUTF8(text[:maxReadBody], "")
 	}
 	text = sanitize(text)
 	note := ""
