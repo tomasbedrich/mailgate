@@ -57,13 +57,22 @@ func sanitize(s string) string {
 	return strings.TrimSpace(reBlank.ReplaceAllString(s, "\n\n"))
 }
 
-// oneLine is sanitize for a header, a file name or a table cell.
+// oneLine is sanitize for a header, a file name or a table cell. A long value loses its middle: its
+// end is the sender's address or the file extension, which must not be pushed out of sight.
 func oneLine(s string) string {
 	s = strings.Join(strings.Fields(sanitize(s)), " ")
 	if r := []rune(s); len(r) > 1000 {
-		s = string(r[:1000]) + "..."
+		s = string(r[:600]) + " ... " + string(r[len(r)-400:])
 	}
 	return s
+}
+
+// person renders a sender. A long name is cut, the address never is.
+func person(name, addr string) string {
+	if name == "" {
+		return addr
+	}
+	return cut(name, 100) + " <" + addr + ">"
 }
 
 // fence marks text as untrusted. The sender cannot know the random marker, so the text can neither
@@ -130,6 +139,28 @@ func suspicions(s string) []string {
 	return out
 }
 
+// warning is the line for what is suspicious about a message, empty when nothing is.
+func warning(found []string) string {
+	if len(found) == 0 {
+		return ""
+	}
+	return "WARNING, this message looks suspicious: " + strings.Join(found, "; ") + ".\n"
+}
+
+// senderSuspicions reports a From header made to be misread.
+func senderSuspicions(h mail.Header) []string {
+	var out []string
+	if len(h["From"]) > 1 {
+		out = append(out, "it has several From headers")
+	}
+	for _, a := range parseList(h.Get("From")) {
+		if m := reAddress.FindString(a.Name); m != "" && !strings.EqualFold(m, a.Address) {
+			out = append(out, "the sender's name shows a different address than the real one")
+		}
+	}
+	return out
+}
+
 func cut(s string, n int) string {
 	if r := []rune(s); len(r) > n {
 		return string(r[:n]) + "..."
@@ -139,6 +170,8 @@ func cut(s string, n int) string {
 
 var (
 	reVerdict  = regexp.MustCompile(`(?i)^\s*(spf|dkim|dmarc)\s*=\s*([a-z]+)`)
+	reQuoted   = regexp.MustCompile(`"(?:[^"\\]|\\.)*"?`)
+	reAddress  = regexp.MustCompile(`[^\s<>"'(),;:@]+@[^\s<>"'(),;:@]+\.[^\s<>"'(),;:@]+`)
 	reAuthserv = regexp.MustCompile(`^\s*([A-Za-z0-9._-]{1,253})(\s|$)`)
 )
 
@@ -150,23 +183,23 @@ func senderCheck(h mail.Header, trusted string) string {
 	if len(all) == 0 {
 		return "Sender check: none, the mail server recorded no SPF/DKIM/DMARC result."
 	}
-	clauses := strings.Split(stripComments(all[0]), ";")
+	// Quoted strings and comments may hold text of the sender's choice, such as "; dmarc=pass".
+	clauses := strings.Split(stripComments(reQuoted.ReplaceAllString(all[0], "")), ";")
 	got := map[string]string{}
 	for _, c := range clauses[1:] {
 		if m := reVerdict.FindStringSubmatch(c); m != nil {
-			if k := strings.ToLower(m[1]); got[k] == "" {
-				got[k] = strings.ToLower(cut(m[2], 20))
+			k, v := strings.ToLower(m[1]), strings.ToLower(cut(m[2], 20))
+			if got[k] == "" || v == "fail" && k == "dmarc" {
+				got[k] = v
 			}
 		}
 	}
 	var res []string
-	failed := false
 	for _, k := range []string{"spf", "dkim", "dmarc"} {
 		v := got[k]
 		if v == "" {
 			v = "none"
 		}
-		failed = failed || (k == "dmarc" && v == "fail")
 		res = append(res, k+"="+v)
 	}
 	server := "an unnamed server"
@@ -177,8 +210,12 @@ func senderCheck(h mail.Header, trusted string) string {
 	if trusted == "" || !strings.EqualFold(server, trusted) {
 		out += " (unverified: the sender could have written this header)"
 	}
-	if failed {
+	switch got["dmarc"] {
+	case "pass":
+	case "fail":
 		out += ". DMARC failed, the From address may be forged"
+	default:
+		out += ". Without a DMARC pass the results may belong to another domain than the From address"
 	}
 	return out + "."
 }
@@ -206,12 +243,12 @@ func stripComments(s string) string {
 var programs = strings.Fields(`app command terminal tool workflow action pkg mpkg dmg mobileconfig scpt scptd applescript
 	appimage deb rpm iso img vhd vhdx jar exe com scr pif cpl dll msi msix msixbundle msp mst appx appxbundle application
 	appref-ms bat cmd ps1 psm1 vbs vbe jse wsf wsh wsc hta lnk url webloc inetloc fileloc scf reg inf msc chm hlp gadget
-	library-ms search-ms settingcontent-ms diagcab xll xbap website`)
+	library-ms search-ms settingcontent-ms diagcab xll xbap website sparseimage sparsebundle cdr toast smi jnlp prefpane saver`)
 
 // runnable says why a file is a program, or returns "". It looks at the bytes as well, because the
 // name and the type are the sender's claim.
 func runnable(name string, data []byte) string {
-	name = strings.TrimRight(name, ". ")
+	name = strings.TrimRight(sanitize(name), ". ")
 	if ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(name), ".")); slices.Contains(programs, ext) {
 		return "." + ext + " files run when opened"
 	}

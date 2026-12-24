@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/mail"
 	"net/textproto"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,15 +21,16 @@ import (
 
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
 	maxMessage  = 60 << 20         // largest message fetched whole
+	dateWindow  = 2000             // hits of a mailbox put in order by date; older ones are in the server's order
 	scanNewest  = 500              // messages of a mailbox compared here when the server finds nothing
 	keepConn    = time.Minute      // an older idle connection may be dead, a new one is opened
 	loginPause  = time.Minute      // after a refused login, so that retries do not lock the account
 	imapTimeout = 60 * time.Second // for one command
+	moveTimeout = 10 * time.Minute // for one that moves a whole message
 )
 
 func init() { imap.CharsetReader = wordDecoder.CharsetReader }
@@ -41,7 +43,7 @@ var connect = func(addr string) (*client.Client, error) {
 type loginError struct{ err error }
 
 func (e loginError) Error() string {
-	return "login refused: " + e.err.Error() + " (most providers need an app password, not the account password)"
+	return "login refused: " + e.err.Error() + " (check that the provider allows IMAP for the account; many need an app password)"
 }
 
 func dialIMAP(ia *imapAccount) (*client.Client, error) {
@@ -55,11 +57,48 @@ func dialIMAP(ia *imapAccount) (*client.Client, error) {
 	}
 	c.Timeout = imapTimeout
 	c.ErrorLog = slog.NewLogLogger(slog.DiscardHandler, slog.LevelError) // errors are returned as well
-	if err := c.Login(ia.User, ia.pass); err != nil {
+	if _, err = wait(c, func() (any, error) { return nil, c.Login(ia.User, ia.pass) }); err != nil {
+		if !closed(c) {
+			err = loginError{err}
+		}
 		c.Terminate()
-		return nil, loginError{err}
+		return nil, err
 	}
 	return c, nil
+}
+
+func closed(c *client.Client) bool {
+	select {
+	case <-c.LoggedOut():
+		return true
+	default:
+		return c.State() == imap.LogoutState
+	}
+}
+
+// wait runs a command that may send a literal. The library waits for the server's go-ahead before
+// it sends one and does not notice when the connection ends meanwhile.
+func wait[T any](c *client.Client, f func() (T, error)) (T, error) {
+	type result struct {
+		v   T
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		v, err := f()
+		done <- result{v, err}
+	}()
+	select {
+	case r := <-done:
+		return r.v, r.err
+	case <-c.LoggedOut():
+	}
+	select { // the answer may have come right before the end
+	case r := <-done:
+		return r.v, r.err
+	case <-time.After(time.Second):
+		return *new(T), errors.New("the connection to the server was lost")
+	}
 }
 
 func listIMAP(c *client.Client) ([]*imap.MailboxInfo, error) {
@@ -109,7 +148,12 @@ func saveDraft(c *client.Client, ia *imapAccount, msg []byte) error {
 			return errors.New(`Drafts mailbox not found, set "drafts" of the account in the config`)
 		}
 	}
-	return c.Append(drafts, []string{imap.DraftFlag, imap.SeenFlag}, time.Now(), bytes.NewReader(msg))
+	c.Timeout = moveTimeout
+	defer func() { c.Timeout = imapTimeout }()
+	_, err := wait(c, func() (any, error) {
+		return nil, c.Append(drafts, []string{imap.DraftFlag, imap.SeenFlag}, time.Now(), bytes.NewReader(msg))
+	})
+	return err
 }
 
 // IMAP reads mail directly from the servers of the accounts in the config, without Apple Mail.
@@ -140,7 +184,8 @@ func NewIMAP(config string, log *slog.Logger) *IMAP {
 func (s *IMAP) accounts() (config, error) {
 	cfg, err := loadConfig(s.Config)
 	if err == nil && len(cfg.IMAP) == 0 {
-		err = errors.New("no mail account is set up, run: mailgate setup")
+		self, _ := os.Executable()
+		err = fmt.Errorf("no mail account is set up, the user has to run in Terminal: %q setup", self)
 	}
 	return cfg, err
 }
@@ -164,7 +209,7 @@ func (s *IMAP) do(ctx context.Context, name string, ia imapAccount, f func(*sess
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if ses.c != nil && time.Since(ses.used) > keepConn {
+	if ses.c != nil && (closed(ses.c) || time.Since(ses.used) > keepConn) {
 		ses.c.Terminate()
 		ses.c = nil
 	}
@@ -189,11 +234,11 @@ func (s *IMAP) do(ctx context.Context, name string, ia imapAccount, f func(*sess
 	c := ses.c
 	stop := context.AfterFunc(ctx, func() { c.Terminate() })
 	err := f(ses, c)
-	if !stop() || err != nil || c.State() == imap.LogoutState {
+	if !stop() || err != nil || closed(c) {
 		c.Terminate()
 		ses.c = nil
 	}
-	ses.used = time.Now()
+	ses.used = time.Now().Round(0) // the wall clock, the other one stops while the Mac sleeps
 	return cmp.Or(ctx.Err(), err)
 }
 
@@ -234,7 +279,7 @@ func (s *IMAP) ListMailboxes(ctx context.Context) (string, error) {
 				if i < 100 {
 					if st, err := c.Status(b.Name, []imap.StatusItem{imap.StatusMessages, imap.StatusUnseen}); err == nil {
 						counts = fmt.Sprintf("%d\t%d", st.Messages, st.Unseen)
-					} else if c.State() == imap.LogoutState {
+					} else if closed(c) {
 						return err
 					}
 				}
@@ -253,10 +298,16 @@ func (s *IMAP) ListMailboxes(ctx context.Context) (string, error) {
 }
 
 // criteria turns the conditions into an IMAP search. The texts are left out when text is false.
-func (in FindIn) criteria(text bool) (*imap.SearchCriteria, error) {
-	since, before, err := in.days()
+// The server compares days in a time zone of its own, so a day is added on both sides.
+func (in FindIn) criteria(text bool) *imap.SearchCriteria {
+	since, before, _ := in.days()
 	c := imap.NewSearchCriteria()
-	c.Since, c.Before = since, before
+	if !since.IsZero() {
+		c.Since = since.AddDate(0, 0, -1)
+	}
+	if !before.IsZero() {
+		c.Before = before.AddDate(0, 0, 1)
+	}
 	if in.UnreadOnly {
 		c.WithoutFlags = append(c.WithoutFlags, imap.SeenFlag)
 	}
@@ -277,17 +328,13 @@ func (in FindIn) criteria(text bool) (*imap.SearchCriteria, error) {
 			c.Or = append(c.Or, [2]*imap.SearchCriteria{to, cc})
 		}
 	}
-	return c, err
+	return c
 }
 
 func people(as ...*imap.Address) string {
 	var out []string
 	for _, a := range as {
-		if a.PersonalName != "" {
-			out = append(out, a.PersonalName+" <"+a.Address()+">")
-		} else {
-			out = append(out, a.Address())
-		}
+		out = append(out, person(a.PersonalName, a.Address()))
 	}
 	return strings.Join(out, ", ")
 }
@@ -314,52 +361,44 @@ func (s *IMAP) Find(ctx context.Context, in FindIn) (string, error) {
 			return "", fmt.Errorf("unknown account %q, see list_mailboxes", in.Account)
 		}
 	}
-	crit, err := in.criteria(true)
-	if err != nil {
+	if _, _, err := in.days(); err != nil {
 		return "", err
 	}
 	limit, offset := in.page()
-	want := offset + limit + 1
 	var mu sync.Mutex
 	var rows []row
-	var notes []string
-	failed := s.each(cfg.IMAP, func(name string, ia imapAccount) error {
-		return s.do(ctx, name, ia, func(_ *session, c *client.Client) error {
-			boxes, err := s.searched(c, in.Mailbox)
-			if err != nil {
-				return err
-			}
-			found, err := s.search(c, name, boxes, crit, want, nil)
-			if err != nil {
-				return err
-			}
-			note := ""
-			if len(found) == 0 && in.Query+in.From+in.To+in.Subject != "" {
-				rest, err := in.criteria(false)
+	opened := false
+	collect := func(crit *imap.SearchCriteria, n int, keep func(*imap.Envelope) bool) []string {
+		return s.each(cfg.IMAP, func(name string, ia imapAccount) error {
+			return s.do(ctx, name, ia, func(_ *session, c *client.Client) error {
+				boxes, err := s.searched(c, in.Mailbox)
 				if err != nil {
 					return err
 				}
-				if found, err = s.search(c, name, boxes, rest, scanNewest, in.matches); err != nil {
-					return err
-				}
-				note = fmt.Sprintf("%s: the server found nothing. Subjects and people of the newest %d messages in each mailbox "+
-					"were also compared without diacritics; bodies were not. Try the words with their exact diacritics.", name, scanNewest)
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			rows = append(rows, found...)
-			if note != "" {
-				notes = append(notes, note)
-			}
-			return nil
+				found, err := s.search(c, name, boxes, search{crit, in, n, keep})
+				mu.Lock()
+				defer mu.Unlock()
+				rows = append(rows, found...)
+				opened = opened || len(boxes) > 0
+				return err
+			})
 		})
-	})
+	}
+	failed := collect(in.criteria(true), offset+limit+1, nil)
 	if len(failed) == len(cfg.IMAP) {
 		return "", errors.New(strings.Join(failed, "\n"))
 	}
+	if !opened {
+		return "", fmt.Errorf("no mailbox contains %q in its name, see list_mailboxes", in.Mailbox)
+	}
+	var notes []string
+	if len(rows) == 0 && in.Query+in.From+in.To+in.Subject != "" {
+		failed = collect(in.criteria(false), scanNewest, in.matches)
+		notes = append(notes, fmt.Sprintf("The servers found nothing, so the subjects and people of the newest %d messages in each mailbox "+
+			"were compared without diacritics. Bodies were not: try the words with their exact diacritics.", scanNewest))
+	}
 	newest(rows)
 	rows = rows[min(offset, len(rows)):]
-	slices.Sort(notes)
 	return strings.Join(slices.Concat([]string{listing(rows, limit, offset)}, notes, failed), "\n"), nil
 }
 
@@ -382,13 +421,22 @@ func (s *IMAP) searched(c *client.Client, filter string) ([]string, error) {
 	return out, nil
 }
 
-// search returns the newest matching messages of the mailboxes, up to n of each.
-func (s *IMAP) search(c *client.Client, acct string, boxes []string, crit *imap.SearchCriteria, n int, keep func(*imap.Envelope) bool) ([]row, error) {
+// search is what to look for in a mailbox: up to n newest messages, and only those keep accepts.
+type search struct {
+	crit *imap.SearchCriteria
+	in   FindIn // for its days
+	n    int
+	keep func(*imap.Envelope) bool
+}
+
+// search returns the newest matching messages of each mailbox.
+func (s *IMAP) search(c *client.Client, acct string, boxes []string, q search) ([]row, error) {
+	since, before, _ := q.in.days()
 	var out []row
 	for _, box := range boxes {
 		st, err := c.Select(box, true)
 		if err != nil {
-			if c.State() == imap.LogoutState {
+			if closed(c) {
 				return nil, err
 			}
 			s.Log.Warn("cannot open mailbox", "account", acct, "mailbox", box, "err", err)
@@ -397,22 +445,30 @@ func (s *IMAP) search(c *client.Client, acct string, boxes []string, crit *imap.
 		if st.Messages == 0 {
 			continue
 		}
-		uids, err := c.UidSearch(crit)
+		uids, err := wait(c, func() ([]uint32, error) { return c.UidSearch(q.crit) })
 		if err != nil {
 			return nil, fmt.Errorf("search in %s: %w", box, err)
 		}
-		if len(uids) == 0 {
-			continue
-		}
 		slices.Sort(uids)
-		set := new(imap.SeqSet)
-		set.AddNum(uids[max(0, len(uids)-n):]...)
-		err = fetchIMAP(c, set, []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope, imap.FetchFlags, imap.FetchInternalDate}, func(m *imap.Message) error {
-			if m.Envelope == nil || (keep != nil && !keep(m.Envelope)) {
-				return nil
+		uids = uids[max(0, len(uids)-max(dateWindow, q.n)):]
+		// The numbers grow in the order messages were added to the mailbox, which after an import or
+		// a move is not the order of their dates.
+		dates := map[uint32]time.Time{}
+		err = fetchIMAP(c, uids, []imap.FetchItem{imap.FetchUid, imap.FetchInternalDate}, func(m *imap.Message) error {
+			if d := m.InternalDate; !d.Before(since) && (before.IsZero() || d.Before(before)) {
+				dates[m.Uid] = d
 			}
-			out = append(out, row{messageKey(acct, st.UidValidity, m.Uid, box), m.InternalDate, people(m.Envelope.From...),
-				m.Envelope.Subject, acct, box, slices.Contains(m.Flags, imap.SeenFlag)})
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		uids = slices.SortedFunc(maps.Keys(dates), func(a, b uint32) int { return cmp.Or(dates[b].Compare(dates[a]), cmp.Compare(b, a)) })
+		err = fetchIMAP(c, uids[:min(len(uids), q.n)], []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope, imap.FetchFlags}, func(m *imap.Message) error {
+			if m.Envelope != nil && (q.keep == nil || q.keep(m.Envelope)) {
+				out = append(out, row{messageKey(acct, st.UidValidity, m.Uid, box), dates[m.Uid], people(m.Envelope.From...),
+					m.Envelope.Subject, acct, box, slices.Contains(m.Flags, imap.SeenFlag)})
+			}
 			return nil
 		})
 		if err != nil {
@@ -422,17 +478,24 @@ func (s *IMAP) search(c *client.Client, acct string, boxes []string, crit *imap.
 	return out, nil
 }
 
-func fetchIMAP(c *client.Client, set *imap.SeqSet, items []imap.FetchItem, f func(*imap.Message) error) error {
-	ch := make(chan *imap.Message, 20)
-	done := make(chan error, 1)
-	go func() { done <- c.UidFetch(set, items, ch) }()
-	var ferr error
-	for m := range ch {
-		if ferr == nil {
-			ferr = f(m)
+func fetchIMAP(c *client.Client, uids []uint32, items []imap.FetchItem, f func(*imap.Message) error) error {
+	for part := range slices.Chunk(uids, 500) { // servers limit the length of a command
+		set := new(imap.SeqSet)
+		set.AddNum(part...)
+		ch := make(chan *imap.Message, 20)
+		done := make(chan error, 1)
+		go func() { done <- c.UidFetch(set, items, ch) }()
+		var ferr error
+		for m := range ch {
+			if ferr == nil {
+				ferr = f(m)
+			}
+		}
+		if err := cmp.Or(<-done, ferr); err != nil {
+			return err
 		}
 	}
-	return cmp.Or(<-done, ferr)
+	return nil
 }
 
 // messageKey is the message id the tools use. The mailbox is last, it may contain any character.
@@ -479,10 +542,9 @@ func (k imapMessage) fetch(ses *session, c *client.Client) ([]byte, error) {
 	if st.UidValidity != k.validity {
 		return nil, errors.New("the server renumbered the mailbox, search for the message again")
 	}
-	set := new(imap.SeqSet)
-	set.AddNum(k.uid)
+	uid := []uint32{k.uid}
 	size := uint32(0)
-	err = fetchIMAP(c, set, []imap.FetchItem{imap.FetchUid, imap.FetchRFC822Size}, func(m *imap.Message) error {
+	err = fetchIMAP(c, uid, []imap.FetchItem{imap.FetchUid, imap.FetchRFC822Size}, func(m *imap.Message) error {
 		size = m.Size
 		return nil
 	})
@@ -492,9 +554,11 @@ func (k imapMessage) fetch(ses *session, c *client.Client) ([]byte, error) {
 	if size > maxMessage {
 		return nil, fmt.Errorf("the message has %d MB, more than mailgate reads", size>>20)
 	}
+	c.Timeout = moveTimeout
+	defer func() { c.Timeout = imapTimeout }()
 	var raw []byte
 	section := &imap.BodySectionName{Peek: true}
-	err = fetchIMAP(c, set, []imap.FetchItem{imap.FetchUid, section.FetchItem()}, func(m *imap.Message) (err error) {
+	err = fetchIMAP(c, uid, []imap.FetchItem{imap.FetchUid, section.FetchItem()}, func(m *imap.Message) (err error) {
 		if r := m.GetBody(section); r != nil {
 			raw, err = io.ReadAll(r)
 		}
@@ -511,28 +575,25 @@ func (k imapMessage) fetch(ses *session, c *client.Client) ([]byte, error) {
 }
 
 func (s *IMAP) Get(ctx context.Context, in GetIn) (string, error) {
-	k, err := s.parseKey(in.ID)
+	raw, k, err := s.raw(ctx, in.ID)
 	if err != nil {
 		return "", err
 	}
-	v := messageView{Offset: in.Offset, AuthServer: k.ia.authServer()}
-	err = s.do(ctx, k.acct, k.ia, func(ses *session, c *client.Client) (err error) {
-		if v.Raw, err = k.fetch(ses, c); err != nil || in.Offset > 0 {
+	v := messageView{Raw: raw, Offset: in.Offset, AuthServer: k.ia.authServer()}
+	if in.Offset == 0 {
+		err := s.do(ctx, k.acct, k.ia, func(_ *session, c *client.Client) (err error) {
+			v.Thread, err = s.thread(c, k, raw)
 			return err
-		}
-		if v.Thread, err = s.thread(c, k, v.Raw); err != nil {
+		})
+		if err != nil {
 			s.Log.Warn("cannot list the conversation", "id", in.ID, "err", err)
 		}
-		return nil
-	})
-	if err != nil {
-		return "", err
 	}
-	v.Attachments, _ = attachmentsOf(v.Raw) // fails only as render does
+	v.Attachments, _ = attachmentsOf(raw) // fails only as render does
 	out, err := v.render()
 	if err != nil {
-		s.Log.Warn("cannot parse the message, returning its source", "id", in.ID, "err", err)
-		return "The message is malformed, this is its source.\n" + fencePage("", sanitize(string(v.Raw)), in.Offset), nil
+		s.Log.Warn("returning the message source", "id", in.ID, "reason", err)
+		return "The message is malformed, this is its source.\n" + fencePage("", sanitize(string(raw)), in.Offset), nil
 	}
 	return out, nil
 }
@@ -562,19 +623,19 @@ func (s *IMAP) thread(c *client.Client, k imapMessage, raw []byte) ([]row, error
 	first.Header = textproto.MIMEHeader{"Message-Id": {refs[0]}}
 	reply.Header = textproto.MIMEHeader{"References": {refs[0]}}
 	crit.Or = [][2]*imap.SearchCriteria{{first, reply}}
-	rows, err := s.search(c, k.acct, in, crit, maxThread, nil)
+	rows, err := s.search(c, k.acct, in, search{crit: crit, n: maxThread})
 	newest(rows)
 	return rows[:min(len(rows), maxThread)], err
 }
 
-func (s *IMAP) Attachment(ctx context.Context, in AttachmentIn) (*mcp.EmbeddedResource, error) {
+func (s *IMAP) Attachment(ctx context.Context, in AttachmentIn) (attachment, error) {
 	raw, _, err := s.raw(ctx, in.ID)
 	if err != nil {
-		return nil, err
+		return attachment{}, err
 	}
 	as, err := attachmentsOf(raw)
 	if err != nil {
-		return nil, err
+		return attachment{}, err
 	}
 	return pickAttachment(as, in.ID, in.N)
 }
@@ -611,10 +672,7 @@ func (s *IMAP) Reply(ctx context.Context, in ReplyIn) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	d := replyDraft(orig, k.ia.identity(k.acct), in.ReplyAll)
-	d.Attribution, d.QuoteText, d.QuoteHTML = quoteOf(orig)
-	d.HTML, d.Attachments = in.HTML, in.Attachments
-	return s.store(ctx, k.acct, k.ia, k.cfg, d)
+	return s.store(ctx, k.acct, k.ia, k.cfg, in.draft(orig, k.ia.identity(k.acct)))
 }
 
 func (s *IMAP) Compose(ctx context.Context, in ComposeIn) (string, error) {
@@ -637,8 +695,7 @@ func (s *IMAP) Compose(ctx context.Context, in ComposeIn) (string, error) {
 		id := ia.identity(name)
 		if id.owns(from.Address) || (in.From == "" && len(cfg.IMAP) == 1) {
 			from = &mail.Address{Name: cmp.Or(from.Name, ia.Name), Address: cmp.Or(from.Address, id.Addresses[0])}
-			return s.store(ctx, name, ia, cfg, &draft{From: from, To: parseAddrs(in.To), Cc: parseAddrs(in.Cc), Bcc: parseAddrs(in.Bcc),
-				Subject: in.Subject, HTML: in.HTML, Attachments: in.Attachments})
+			return s.store(ctx, name, ia, cfg, in.draft(from))
 		}
 		addrs = append(addrs, id.Addresses...)
 	}

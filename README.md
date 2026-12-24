@@ -20,10 +20,10 @@ sandbox and serves MCP over HTTP on `127.0.0.1:8788`. The macOS privacy permissi
 
 ## Install with Claude Desktop, no Apple Mail
 
-On a Mac with Go, build one file that runs on Intel and Apple silicon:
+On a Mac with Go, build `bin/mailgate-macos`, one file that runs on Intel and Apple silicon:
 
 ```sh
-make dist    # bin/mailgate-macos
+make dist
 ```
 
 Before you start, get a password for each account:
@@ -38,15 +38,23 @@ Copy the file to the other Mac, quit Claude Desktop there and run in Terminal:
 
 ```sh
 cd ~/Downloads
-xattr -d com.apple.quarantine mailgate-macos    # "No such xattr" is fine
+xattr -d com.apple.quarantine mailgate-macos
 chmod +x mailgate-macos
 ./mailgate-macos setup
 ```
 
+"No such xattr" is fine, it means macOS did not mark the file as downloaded.
+
 It asks for each account, finds the IMAP server by the domain, tests the login, saves the password to the
 keychain, copies itself to `~/Library/Application Support/mailgate/bin` and adds itself to Claude Desktop's config
-(the old config is kept as `.bak`). Open Claude Desktop and ask it to list your mailboxes. Run `setup` again to add
-an account, change a password or upgrade.
+(the original config is kept as `.bak`). Open Claude Desktop and ask it to list your mailboxes. Run `setup` again to
+add an account, change a password (enter the same address) or upgrade. To remove an account, delete its entry from
+`~/Library/Application Support/mailgate/config.json` and its `mailgate` password in Keychain Access.
+
+Claude Desktop gets attachments as text or images, because it does not pass other files to the model: text files, PDF,
+Word, RTF, ODT and pictures. Scanned PDFs and spreadsheets other than CSV cannot be read.
+
+Not yet tested with a live Seznam account or in Claude Desktop itself, only against test IMAP servers.
 
 Claude on the phone cannot use it: the phone app reaches only servers on the internet, and mailgate runs only on
 the Mac.
@@ -56,13 +64,14 @@ the Mac.
 Reading, in both ways:
 
 - **Messages are fenced as untrusted**: every line the sender wrote is prefixed with a random marker, invisible
-  characters and image markup are neutralised, hidden HTML is left out, and links show where they lead.
+  characters and image markup are neutralised, HTML hidden in the common ways is left out, and links show where they lead.
 - **Findings come before the fence**: the SPF, DKIM and DMARC result, and warnings about text that looks like
   prompt injection, look-alike letters, and links whose text names another site. They are hints, not a filter.
-- **Programs are blocked** as attachments, by extension and by content. Other files are returned unchanged.
+- **Programs are blocked** as attachments, by extension and by content.
 - **Conversation**: `get_message` also lists the other messages of the thread.
 - **Drafts take only simple HTML**: text formatting, lists, tables and links. Images and other remote content are
-  refused, because opening the draft would load them and a URL can carry data out.
+  refused, because opening the draft would load them and a URL can carry data out. Styles that could hide text (color,
+  font size, position) are dropped. The quote in drafts saved over IMAP loses scripts, images and hidden parts.
 
 With Apple Mail:
 
@@ -109,7 +118,8 @@ With IMAP:
 Any local process of your user can call the endpoint of `mailgate serve`, as it could run `osascript` itself. Browser
 requests are rejected (cross-origin and DNS-rebinding protection). The agent can read all mail and
 create drafts, but nothing is sent without you pressing Send. A draft can carry any file your user
-can read as an attachment, so check attachments before sending a draft you did not ask for.
+can read as an attachment, except from the usual places of keys, passwords and app data (`~/.ssh`, `~/.config`,
+`~/Library/Application Support`, `.env`, ...), so check attachments before sending a draft you did not ask for.
 
 A message can try to give the agent orders (prompt injection). The fence and the warnings make that less likely to
 work, they do not prevent it. mailgate itself has no way to send data out, but an agent with a browser or a shell has.
@@ -119,11 +129,11 @@ work, they do not prevent it. mailgate itself has no way to send data out, but a
 Prerequisites: macOS, Go 1.26.4 or newer.
 
 ```sh
-make cert      # once: self-signed code signing certificate "mailgate" in the login keychain
+make cert
 make install
 ```
 
-`make cert` makes macOS privacy permissions survive upgrades; without it the binary is signed ad
+`make cert`, needed only once, creates a self-signed code signing certificate "mailgate" in the login keychain. It makes macOS privacy permissions survive upgrades; without it the binary is signed ad
 hoc and they must be granted again after every install. `make install` builds `bin/mailgate`
 (hardened runtime), installs it to `/usr/local/bin/mailgate`
 (asks for sudo) and starts the LaunchAgent `cz.tbedrich.mailgate`. Logs: `~/Library/Logs/mailgate.log`.

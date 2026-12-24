@@ -96,6 +96,8 @@ func TestSenderCheck(t *testing.T) {
 		{[]string{gmail, "evil; spf=fail"}, "mx.google.com", "Sender check: spf=pass dkim=pass dmarc=pass according to mx.google.com."},
 		{[]string{gmail}, "", "Sender check: spf=pass dkim=pass dmarc=pass according to mx.google.com (unverified: the sender could have written this header)."},
 		{[]string{"evil; dmarc=pass", gmail}, "mx.google.com", "Sender check: spf=none dkim=none dmarc=pass according to evil (unverified: the sender could have written this header)."},
+		{[]string{`mx.google.com; spf=pass smtp.mailfrom="a; dmarc=pass"@evil.cz`}, "mx.google.com", "Sender check: spf=pass dkim=none dmarc=none according to mx.google.com. Without a DMARC pass the results may belong to another domain than the From address."},
+		{[]string{"mx.google.com; dmarc=pass; dmarc=fail"}, "mx.google.com", "Sender check: spf=none dkim=none dmarc=fail according to mx.google.com. DMARC failed, the From address may be forged."},
 		{[]string{"mx.google.com; dmarc=fail"}, "mx.google.com", "Sender check: spf=none dkim=none dmarc=fail according to mx.google.com. DMARC failed, the From address may be forged."},
 	} {
 		h := mail.Header{}
@@ -121,6 +123,7 @@ func TestRunnable(t *testing.T) {
 		{"faktura.pdf", "MZ\x90\x00\x03", true},
 		{"zeme.csv", "MZ,Mozambik\nCZ,Česko", false},
 		{"skript.py", "#!/usr/bin/python3", false},
+		{"faktura.ex\u200be", "", true},
 	} {
 		if got := runnable(c.name, []byte(c.data)); (got != "") != c.blocked {
 			t.Errorf("%s %q: got %q", c.name, c.data, got)
@@ -141,6 +144,12 @@ func TestHTMLToText(t *testing.T) {
 		{"<p>Body:</p><ul><li>jedna</li><li><p>dvě</p><ul><li>x</li></ul></li></ul>konec", "Body:\n\n- jedna\n- dvě\n\n- x\n\nkonec"},
 		{"<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>", "a b\nc"},
 		{"<pre>a\n  b</pre>", "a\n  b"},
+		{`<div style="white-space:pre-wrap">a` + "\n  b</div>", "a\n  b"},
+		{"<style>/* x */ .h, #i {display:none} @media print {.p{display:none}}</style><p class='x H'>x</p><p id=i>y</p><p class=p>a</p>", "a"},
+		{`<p style="font: 0/0 Arial">x</p><p style="font-size:1px">y</p><p style="display:/**/none">z</p>a`, "a"},
+		{`<a href="https:\\evil.cz\x">a</a>`, "a <https://evil.cz/x>"},
+		{`<a href="https://x.cz:bad/">a</a>`, "a <https://x.cz:bad/>"},
+		{`<a href="tel:+420123">zavolejte</a> main.go`, "zavolejte <tel:+420123> main.go"},
 		{"<title>t</title><style>p{}</style><script>x</script>a", "a"},
 		{`a<div style="display:none">x</div><span hidden>y</span><p style="opacity: 0 !important">z</p>`, "a"},
 		{`<span style="opacity:0.5">a</span><span style="font-size:0.9em">b</span>`, "ab"},
@@ -156,7 +165,7 @@ func TestHTMLToText(t *testing.T) {
 		}
 	}
 	_, links := htmlToText(`<a href="https://evil.example/x">www.mojebanka.cz</a><a href="https://login.x.cz">x.cz</a><a href="https://y.cz">smlouva.pdf</a>`, true)
-	if len(links) != 1 || links[0] != "a link reads www.mojebanka.cz but opens evil.example" {
+	if len(links) != 1 || links[0] != "a link reads mojebanka.cz but opens evil.example" {
 		t.Errorf("mismatched links: %q", links)
 	}
 }
@@ -166,9 +175,11 @@ func TestCleanDraft(t *testing.T) {
 		"<p>Ahoj,</p><p>a &amp; b<br>J.</p>":                            "<p>Ahoj,</p><p>a &amp; b<br/>J.</p>",
 		`<p onclick="x" class="y">a<!-- c --></p>`:                      "<p>a</p>",
 		`<a href="https://x.cz/?a=1&b=2">x</a>`:                         `<a href="https://x.cz/?a=1&amp;b=2">x</a>`,
-		`<span style="color: red; background: url(https://e)">a</span>`: `<span style="color: red">a</span>`,
+		`<span style="color: red; background: url(https://e)">a</span>`: `<span>a</span>`,
 		`<td background="https://e">a</td>`:                             "a",
-		"prostý text":                                                   "prostý text",
+		"prostý text\nna dva řádky":                                     "prostý text<br/>na dva řádky",
+		`<p style="font-size:0;display:none;margin:-99px">a</p>`:        "<p>a</p>",
+		`<p style="font-weight: bold; text-align: center">a</p>`:        `<p style="font-weight: bold; text-align: center">a</p>`,
 	} {
 		if got, err := cleanDraft(in); err != nil || got != want {
 			t.Errorf("%s: got %q, %v, want %q", in, got, err, want)
@@ -185,6 +196,77 @@ func TestCleanDraft(t *testing.T) {
 	}
 }
 
+func TestCleanQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		`</div></blockquote><p style="color:red">a</p>`:               `<p style="color: red">a</p>`,
+		`<center>a<img src="https://e/?x"><b>b</b></center>`:          "a<b>b</b>",
+		`<p style="display:none">x</p><script>x</script><a href=/r>a`: "<a>a</a>",
+		`<td background="https://e" style="background:url(//e)">a`:    "a",
+	} {
+		if got, err := cleanQuote(in); err != nil || got != want {
+			t.Errorf("%s: got %q, %v, want %q", in, got, err, want)
+		}
+	}
+}
+
+func TestHTMLTooDeep(t *testing.T) {
+	deep := strings.Repeat("<div>", 5000)
+	if got, _ := htmlToText(deep+"a &amp; b<br>c", true); !strings.Contains(got, "a & b\nc") {
+		t.Errorf("got %q", got)
+	}
+	orig, _ := parseMessage([]byte("From: a@x.cz\r\nContent-Type: text/html\r\n\r\n" + deep + "<img src=https://e>ahoj"))
+	if _, _, htm := quoteOf(orig); !strings.Contains(htm, "ahoj") || strings.Contains(htm, "<img") {
+		t.Errorf("quote: %q", htm)
+	}
+}
+
+func TestSenderShown(t *testing.T) {
+	long := strings.Repeat("Banka ", 300)
+	v := messageView{Raw: []byte("From: \"podpora@banka.cz " + long + "\" <x@evil.cz>\r\nFrom: b@x.cz\r\n\r\na")}
+	out, err := v.render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"several From headers", "shows a different address", "... <x@evil.cz>\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q is missing in:\n%s", want, out)
+		}
+	}
+	if got := oneLine(strings.Repeat("a", 5000) + ".exe"); len(got) > 1100 || !strings.HasSuffix(got, ".exe") {
+		t.Errorf("a long name: %q", got)
+	}
+}
+
+func bodyOf(t *testing.T, raw string) bodyText {
+	t.Helper()
+	msg, err := parseMessage([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return readBody(map[string][]string(msg.Header), msg.Body, 0)
+}
+
+func TestReadBodyOddities(t *testing.T) {
+	for name, c := range map[string]struct{ in, want string }{
+		"charset in a meta tag":   {"Content-Type: text/html\r\n\r\n<meta charset=windows-1250><p>k\xf9\xf2</p>", "kůň"},
+		"no charset":              {"Content-Type: text/plain\r\n\r\nk\xf9\xf2", "kůň"},
+		"malformed parameters":    {"Content-Type: multipart/mixed; boundary=b; a b\r\n\r\n--b\r\nContent-Type: text/html; =\r\n\r\n<b>a</b>\r\n--b--\r\n", "a"},
+		"the last HTML wins":      {"Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\nx\r\n--b\r\nContent-Type: text/html\r\n\r\na\r\n--b--\r\n", "a"},
+		"more parts than allowed": {"Content-Type: multipart/mixed; boundary=b\r\n\r\na" + strings.Repeat("\r\n--b\r\nContent-Type: image/png\r\n\r\n", 5000) + "\r\n--b\r\n\r\nlate\r\n--b--\r\n", ""},
+	} {
+		if got := strings.TrimSpace(bodyOf(t, c.in).text); got != c.want {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+	}
+	b := bodyOf(t, "Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\n\r\nplain\r\n--b\r\nContent-Type: text/html\r\n\r\n<img src=x>\r\n--b--\r\n")
+	if b.text != "plain" || !b.emptyHTML {
+		t.Errorf("empty HTML: %+v", b)
+	}
+	if _, err := parseMessage([]byte("ignore this: \r\nbad line secret\r\n\r\n")); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Errorf("the error quotes the message: %v", err)
+	}
+}
+
 func TestReadBody(t *testing.T) {
 	const nested = "Content-Type: multipart/mixed; boundary=a\r\n\r\n" +
 		"--a\r\nContent-Type: text/plain\r\n\r\nprvní\r\n" +
@@ -197,7 +279,7 @@ func TestReadBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _, _ := readBody(map[string][]string(msg.Header), msg.Body, 0)
+	got := readBody(map[string][]string(msg.Header), msg.Body, 0).text
 	want := "první\n\n--- Attached message ---\nFrom: b@x.cz\nSubject: vnitřní\n\ntělo\n\ndruhá"
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)

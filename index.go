@@ -9,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net/mail"
@@ -190,10 +189,7 @@ func partText(h textproto.MIMEHeader, body io.Reader, depth int) string {
 	if depth > 10 {
 		return ""
 	}
-	mt, params, err := mime.ParseMediaType(h.Get("Content-Type"))
-	if err != nil {
-		mt, params = "text/plain", nil
-	}
+	mt, params := mediaType(h, "text/plain")
 	body = decodeTransfer(h, body)
 	switch {
 	case strings.HasPrefix(mt, "multipart/"):
@@ -216,7 +212,7 @@ func partText(h textproto.MIMEHeader, body io.Reader, depth int) string {
 		}
 		return msg.Header.Get("Subject") + "\n" + partText(textproto.MIMEHeader(msg.Header), msg.Body, depth+1)
 	case mt == "text/plain" || mt == "text/html":
-		s := decodeText(params, body)
+		s := decodeText(mt, params, body, maxBody)
 		if mt == "text/html" {
 			s = html.UnescapeString(reTag.ReplaceAllString(reScript.ReplaceAllString(s, " "), " "))
 		}

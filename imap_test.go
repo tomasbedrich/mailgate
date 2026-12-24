@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -133,7 +134,7 @@ func TestIMAPGet(t *testing.T) {
 		}
 	}
 	r, err := s.Attachment(context.Background(), AttachmentIn{"Práce:1:1:INBOX", 1})
-	if err != nil || string(r.Resource.Blob) != "a,\xe8\n" {
+	if err != nil || string(r.Data) != "a,\xe8\n" {
 		t.Errorf("attachment: %v, %v", r, err)
 	}
 	for _, id := range []string{"10", "Práce:2:1:INBOX", "Práce:1:99:INBOX", "x:1:1:INBOX", "Práce:1:1:nope"} {
@@ -146,7 +147,7 @@ func TestIMAPGet(t *testing.T) {
 func TestIMAPDrafts(t *testing.T) {
 	s, u, _ := fakeIMAP(t)
 	out, err := s.Reply(context.Background(), ReplyIn{ID: "Práce:1:1:INBOX", HTML: "<p>Přijdu.</p>"})
-	if err != nil || out != "Draft saved to Drafts of Práce: Re: Schůze; to jan@x.cz" {
+	if err != nil || out != `Draft saved to Drafts of Práce: subject "Re: Schůze"; to jan@x.cz; no signature is configured` {
 		t.Fatalf("reply: %q, %v", out, err)
 	}
 	if _, err := s.Compose(context.Background(), ComposeIn{To: []string{"a@x.cz"}, Subject: "Nové", HTML: "<p>x</p>"}); err != nil {
@@ -169,6 +170,91 @@ func TestIMAPDrafts(t *testing.T) {
 	}
 	if decodeHeader(m.Header.Get("From")) != "Já <me@firma.cz>" || m.Header.Get("In-Reply-To") != "<a@x>" {
 		t.Errorf("headers: %v", m.Header)
+	}
+}
+
+func TestIMAPOrder(t *testing.T) {
+	s, u, _ := fakeIMAP(t)
+	mb, _ := u.GetMailbox("INBOX")
+	for _, day := range []int{20, 1} { // the last one added is the oldest
+		mb.CreateMessage(nil, time.Date(2026, 11, day, 12, 0, 0, 0, time.Local), strings.NewReader("From: x@y.cz\r\nSubject: x\r\n\r\nx\r\n"))
+	}
+	out, err := s.Find(context.Background(), FindIn{Mailbox: "inbox", Limit: 1})
+	if err != nil || ids(out) != "Práce:1:2:INBOX" {
+		t.Errorf("got %s, %v", out, err)
+	}
+	out, err = s.Find(context.Background(), FindIn{Mailbox: "inbox", Limit: 1, Offset: 2})
+	if err != nil || ids(out) != "Práce:1:3:INBOX" {
+		t.Errorf("got %s, %v", out, err)
+	}
+	if _, err := s.Find(context.Background(), FindIn{Mailbox: "nope"}); err == nil || !strings.Contains(err.Error(), "list_mailboxes") {
+		t.Errorf("unknown mailbox: %v", err)
+	}
+}
+
+// A server that ends the connection on a command must give an error, soon, and not an empty result.
+func TestIMAPDropped(t *testing.T) {
+	for _, drop := range []string{"LOGIN", "LIST", "EXAMINE", "SEARCH", "FETCH", "APPEND"} {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				go dropOn(c, drop)
+			}
+		}()
+		s, _, _ := fakeIMAP(t)
+		path := filepath.Join(t.TempDir(), "config.json")
+		writeJSON(path, config{IMAP: map[string]imapAccount{"x": {Host: l.Addr().String(), User: "me@x.cz", Drafts: "Drafts"}}})
+		s.Config = path
+		done := make(chan error, 1)
+		go func() {
+			var err error
+			if drop == "APPEND" {
+				_, err = s.Compose(context.Background(), ComposeIn{To: []string{"a@x.cz"}, Subject: "x", HTML: "x"})
+			} else {
+				_, err = s.Find(context.Background(), FindIn{Query: "kůň"})
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil || strings.Contains(err.Error(), "login refused") {
+				t.Errorf("%s: got %v", drop, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: hangs", drop)
+		}
+	}
+}
+
+func dropOn(c net.Conn, drop string) {
+	defer c.Close()
+	fmt.Fprint(c, "* OK [CAPABILITY IMAP4rev1] ready\r\n")
+	for in := bufio.NewScanner(c); in.Scan(); {
+		f := strings.Fields(in.Text())
+		if len(f) < 2 || strings.Contains(strings.ToUpper(in.Text()), " "+drop) {
+			return
+		}
+		switch strings.ToUpper(f[1]) {
+		case "LIST":
+			fmt.Fprint(c, "* LIST () \"/\" INBOX\r\n")
+		case "EXAMINE":
+			fmt.Fprint(c, "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n")
+		case "UID":
+			if strings.HasSuffix(in.Text(), "}") {
+				fmt.Fprint(c, "+ go on\r\n")
+				in.Scan()
+			}
+			fmt.Fprint(c, "* SEARCH 1\r\n")
+		}
+		fmt.Fprintf(c, "%s OK done\r\n", f[0])
 	}
 }
 
@@ -203,7 +289,7 @@ func TestMCP(t *testing.T) {
 	for name, b := range map[string]source{"imap": s, "apple": fakeMail(t)} {
 		ct, st := mcp.NewInMemoryTransports()
 		ctx := context.Background()
-		if _, err := newServer(b, "", slog.New(slog.DiscardHandler)).Connect(ctx, st, nil); err != nil {
+		if _, err := newServer(b, appleMail, slog.New(slog.DiscardHandler)).Connect(ctx, st, nil); err != nil {
 			t.Fatal(err)
 		}
 		cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
@@ -294,6 +380,43 @@ func TestWizard(t *testing.T) {
 	}
 }
 
+func TestWizardChanges(t *testing.T) {
+	var out strings.Builder
+	stores, checks := 0, []error{errors.New("no such host"), nil, nil}
+	w := &wizard{
+		// The known address keeps its name; the server is asked for again after a network error.
+		in:     bufio.NewReader(strings.NewReader("JAN@firma.cz\n\nbad.host\nimap.firma.cz\ny\nb@firma.cz\n\n\n\ny\n\n-\n")),
+		out:    &out,
+		secret: func() (string, error) { return "p", nil },
+		check: func(ia *imapAccount) (string, error) {
+			err := checks[0]
+			if len(checks) > 1 {
+				checks = checks[1:]
+			}
+			return "Drafts", err
+		},
+		store: func(a, p string) error {
+			if stores++; stores == 1 {
+				return errors.New("keychain")
+			}
+			return nil
+		},
+		mx: func(string) ([]*net.MX, error) { return nil, errors.New("none") },
+	}
+	cfg := config{Signature: "old", IMAP: map[string]imapAccount{"firma.cz": {User: "jan@firma.cz", Host: "old", Name: "Jan", AuthServer: "mx"}}}
+	saves := 0
+	if err := w.run(&cfg, func() error { saves++; return nil }); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	a, b := cfg.IMAP["firma.cz"], cfg.IMAP["b@firma.cz"]
+	if len(cfg.IMAP) != 2 || a.Host != "imap.firma.cz" || a.Name != "Jan" || a.AuthServer != "mx" || b.User != "b@firma.cz" || cfg.Signature != "" {
+		t.Errorf("config %+v\n%s", cfg, out.String())
+	}
+	if saves < 2 || stores != 3 {
+		t.Errorf("%d saves, %d stores", saves, stores)
+	}
+}
+
 func TestConnectClaude(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "Claude", "claude_desktop_config.json")
 	if err := connectClaude(p, "/x/mailgate"); err != nil {
@@ -317,6 +440,13 @@ func TestConnectClaude(t *testing.T) {
 	if got.Preferences["n"] != "12345678901234567890" || got.McpServers["other"].Command != "y" ||
 		got.McpServers["mailgate"].Command != "/x/mailgate" || got.McpServers["mailgate"].Args[0] != "stdio" {
 		t.Errorf("got %s", b)
+	}
+	os.WriteFile(p, []byte("null"), 0o600)
+	if err := connectClaude(p, "/x/mailgate"); err != nil {
+		t.Error(err)
+	}
+	if b, _ := os.ReadFile(p + ".bak"); !strings.Contains(string(b), `"other"`) || strings.Contains(string(b), "/x/mailgate") {
+		t.Errorf("the first backup was replaced: %s", b)
 	}
 	os.WriteFile(p, []byte("{broken"), 0o600)
 	if err := connectClaude(p, "/x/mailgate"); err == nil {

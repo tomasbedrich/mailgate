@@ -23,7 +23,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/text/unicode/norm"
 	"modernc.org/sqlite"
 )
@@ -91,7 +90,7 @@ on run argv
   my waitForWindow(subj)
   set sigState to my dropDuplicateSignature(r, plainText)
   set richState to my pasteAndSave(htmlText, richTitles, attachPaths)
-  return "Draft saved in the thread and left open in Mail: " & subj & richState & sigState
+  return "Draft saved in the thread and left open in Mail" & richState & sigState
 end run
 ` + findMessageHandler + draftHandlers
 
@@ -125,7 +124,7 @@ on run argv
   if bodyArea is missing value then error "Message body not found in the new message window, nothing was pasted."
   tell application "System Events" to set focused of bodyArea to true
   set richState to my pasteAndSave(htmlText, richTitles, attachPaths)
-  return "New message saved to Drafts and left open in Mail: " & subj & richState & sigState
+  return "New message saved to Drafts and left open in Mail" & richState & sigState
 end run
 
 -- entire contents does not reach the message body of a new message window.
@@ -511,10 +510,6 @@ func queryRows(ctx context.Context, db *sql.DB, accts map[string]string, query s
 		if err := rows.Scan(&id, &date, &name, &addr, &subject, &box, &read, &labels); err != nil {
 			return nil, err
 		}
-		from := addr.String
-		if name.String != "" {
-			from = name.String + " <" + addr.String + ">"
-		}
 		h, p := splitURL(box)
 		if labels.String != "" {
 			var ls []string
@@ -524,7 +519,7 @@ func queryRows(ctx context.Context, db *sql.DB, accts map[string]string, query s
 			}
 			p = strings.Join(ls, ", ")
 		}
-		out = append(out, row{strconv.FormatInt(id, 10), time.Unix(date, 0), from, subject.String, accts[h], p, read != 0})
+		out = append(out, row{strconv.FormatInt(id, 10), time.Unix(date, 0), person(name.String, addr.String), subject.String, accts[h], p, read != 0})
 	}
 	return out, rows.Err()
 }
@@ -598,11 +593,7 @@ func (m *Mail) Get(ctx context.Context, in GetIn) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	warning := ""
-	if w := suspicions(out); len(w) > 0 {
-		warning = "WARNING, this message looks suspicious: " + strings.Join(w, "; ") + ".\n"
-	}
-	return warning + "The message file is not available, so attachments, link destinations and the sender check are missing.\n" +
+	return warning(suspicions(out)) + "The message file is not available, so attachments, link destinations and the sender check are missing.\n" +
 		fencePage("", sanitize(out), in.Offset), nil
 }
 
@@ -617,12 +608,14 @@ func (m *Mail) getFile(ctx context.Context, id int64, acct string, offset int) (
 		return "", err
 	}
 	v := messageView{Raw: raw, Offset: offset}
-	msg, err := parseMessage(raw)
-	if err != nil {
-		return "", err
-	}
-	if body, _, _ := readBody(textproto.MIMEHeader(msg.Header), msg.Body, 0); strings.HasSuffix(p, ".partial.emlx") && sanitize(body) == "" {
-		return "", errors.New("the body is not downloaded")
+	if strings.HasSuffix(p, ".partial.emlx") {
+		msg, err := parseMessage(raw)
+		if err != nil {
+			return "", err
+		}
+		if sanitize(readBody(textproto.MIMEHeader(msg.Header), msg.Body, 0).text) == "" {
+			return "", errors.New("the body is not downloaded")
+		}
 	}
 	if v.Attachments, err = emlxAttachments(p); err != nil {
 		return "", err
@@ -638,18 +631,18 @@ func (m *Mail) getFile(ctx context.Context, id int64, acct string, offset int) (
 	return v.render()
 }
 
-func (m *Mail) Attachment(ctx context.Context, in AttachmentIn) (*mcp.EmbeddedResource, error) {
+func (m *Mail) Attachment(ctx context.Context, in AttachmentIn) (attachment, error) {
 	id, err := messageID(in.ID)
 	if err != nil {
-		return nil, err
+		return attachment{}, err
 	}
 	p, err := m.emlxPath(ctx, id)
 	if err != nil {
-		return nil, err
+		return attachment{}, err
 	}
 	as, err := emlxAttachments(p)
 	if err != nil {
-		return nil, err
+		return attachment{}, err
 	}
 	return pickAttachment(as, in.ID, in.N)
 }
@@ -665,6 +658,11 @@ func draftArgs(body string) (titles, plain string) {
 	return titles, html.UnescapeString(reTag.ReplaceAllString(body, " "))
 }
 
+// private are directories with keys, passwords and mail. mailgate may run outside the agent's
+// sandbox, so it must not hand the agent files from them through a draft.
+var private = regexp.MustCompile(`(?i)/(\.(ssh|gnupg|aws|azure|kube|docker|config|opgate|password-store|claude[^/]*)|` +
+	`Library/(Keychains|Mail|Messages|Cookies|Safari|Application Support))/|/\.(env[^/]*|netrc|npmrc|pgpass|git-credentials)$`)
+
 func checkFiles(paths []string) error {
 	for _, p := range paths {
 		if !filepath.IsAbs(p) {
@@ -676,6 +674,13 @@ func checkFiles(paths []string) error {
 		}
 		if !fi.Mode().IsRegular() {
 			return fmt.Errorf("attachment is not a regular file: %s", p)
+		}
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return err
+		}
+		if private.MatchString(filepath.Clean(p)) || private.MatchString(real) {
+			return fmt.Errorf("attachment is in a private place, the user has to attach it: %s", p)
 		}
 	}
 	return nil

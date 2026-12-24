@@ -80,105 +80,136 @@ func (w *wizard) ask(question, def string) (string, error) {
 	return s, nil
 }
 
-// addAccount asks for one account and saves it once its login works.
-func (w *wizard) addAccount(cfg *config) error {
-	var ia imapAccount
-	for {
-		s, err := w.ask("E-mail address", "")
+// addAccount asks for one account and saves it once its login works. It returns false when the user
+// gave no address.
+func (w *wizard) addAccount(cfg *config) (bool, error) {
+	question := "E-mail address"
+	if len(cfg.IMAP) > 0 {
+		question += " (one you already added to change it, empty = continue)"
+	}
+	var addr string
+	for addr == "" {
+		s, err := w.ask(question, "")
 		if err != nil {
-			return err
+			return false, err
+		}
+		if s == "" && len(cfg.IMAP) > 0 {
+			return false, nil
 		}
 		if a, err := mail.ParseAddress(s); err == nil {
-			ia.User = a.Address
-			break
+			addr = a.Address
+		} else {
+			fmt.Fprintln(w.out, "This is not an e-mail address.")
 		}
-		fmt.Fprintln(w.out, "This is not an e-mail address.")
 	}
-	_, domain, _ := strings.Cut(ia.User, "@")
+	_, domain, _ := strings.Cut(addr, "@")
 	p := providerOf(domain, w.mx)
 	if p.no != "" {
-		fmt.Fprintf(w.out, "%s cannot be added: %s.\n", ia.User, p.no)
-		return nil
+		fmt.Fprintf(w.out, "%s cannot be added: %s.\n", addr, p.no)
+		return true, nil
 	}
-	name, err := "", error(nil)
-	for name == "" || strings.ContainsAny(name, ":\t") {
-		if name, err = w.ask("Name of the account for Claude, without a colon", domain); err != nil {
-			return err
+
+	name, ia := "", imapAccount{User: addr, Host: p.host}
+	for n, old := range cfg.IMAP {
+		if strings.EqualFold(old.User, addr) {
+			name, ia = n, old
 		}
 	}
-	if old, ok := cfg.IMAP[name]; ok && old.User != ia.User {
-		fmt.Fprintf(w.out, "%s is already the name of %s, choose another.\n", name, old.User)
-		return nil
-	} else if ok {
-		ia = old
+	var err error
+	if name == "" {
+		def := domain
+		if _, taken := cfg.IMAP[def]; taken {
+			def = addr
+		}
+		for name == "" {
+			if name, err = w.ask("Name of the account for Claude", def); err != nil {
+				return false, err
+			}
+			if _, taken := cfg.IMAP[name]; taken || strings.ContainsAny(name, ":\t") {
+				fmt.Fprintln(w.out, "This name is taken or has a colon, choose another.")
+				name = ""
+			}
+		}
 	}
 	if ia.Name, err = w.ask("Your name, shown to recipients", ia.Name); err != nil {
-		return err
-	}
-	if ia.Host == "" {
-		ia.Host = p.host
+		return false, err
 	}
 	if ia.Host, err = w.ask("IMAP server", ia.Host); err != nil {
-		return err
+		return false, err
 	}
 	fmt.Fprintln(w.out, p.hint)
 	for {
 		fmt.Fprint(w.out, "Password (not shown, empty = skip this account): ")
 		if ia.pass, err = w.secret(); err != nil {
-			return err
+			return false, err
 		}
 		fmt.Fprintln(w.out)
 		if ia.pass == "" {
-			return nil
+			return true, nil
 		}
-		if p.host == google.host {
+		if strings.HasPrefix(ia.Host, google.host) {
 			ia.pass = strings.ReplaceAll(ia.pass, " ", "") // Google shows it in groups of four
 		}
 		drafts, err := w.check(&ia)
 		if err != nil {
 			fmt.Fprintln(w.out, "It does not work:", err)
+			if !errors.As(err, &loginError{}) {
+				if ia.Host, err = w.ask("IMAP server", ia.Host); err != nil {
+					return false, err
+				}
+			}
 			continue
 		}
 		if drafts == "" {
 			if ia.Drafts, err = w.ask("Drafts mailbox not found. Its name on the server", "Drafts"); err != nil {
-				return err
+				return false, err
 			}
 			drafts = ia.Drafts
 		}
 		if err := w.store(name, ia.pass); err != nil {
-			return err
+			fmt.Fprintln(w.out, err)
+			continue
 		}
 		if cfg.IMAP == nil {
 			cfg.IMAP = map[string]imapAccount{}
 		}
 		cfg.IMAP[name] = ia
 		fmt.Fprintf(w.out, "Connected. Drafts will be saved to %q.\n", drafts)
-		return nil
+		return true, nil
 	}
 }
 
+// run asks for accounts. It calls save after each, so an interrupted setup leaves working accounts.
 func (w *wizard) run(cfg *config, save func() error) error {
-	for {
-		if err := w.addAccount(cfg); err != nil {
-			return err
-		}
-		if err := save(); err != nil {
-			return err
-		}
-		more, err := w.ask("Add another account? y/n", "n")
+	for more := true; more; {
+		added, err := w.addAccount(cfg)
 		if err != nil {
 			return err
 		}
-		if !strings.HasPrefix(strings.ToLower(more), "y") && !strings.HasPrefix(strings.ToLower(more), "a") {
+		if len(cfg.IMAP) > 0 {
+			if err := save(); err != nil {
+				return err
+			}
+		}
+		if !added {
 			break
 		}
+		answer, err := w.ask("Add another account? y/n", "n")
+		if err != nil {
+			return err
+		}
+		answer = strings.ToLower(answer)
+		more = strings.HasPrefix(answer, "y") || strings.HasPrefix(answer, "a") // also "ano"
 	}
 	if len(cfg.IMAP) == 0 {
 		return errors.New("no account was added")
 	}
-	var err error
-	if cfg.Signature, err = w.ask("Signature below drafts, one line, empty = none", cfg.Signature); err != nil {
+	sig, err := w.ask("Signature below drafts, one line, - = none", cfg.Signature)
+	if err != nil {
 		return err
+	}
+	if cfg.Signature = sig; sig == "-" {
+		cfg.Signature = ""
 	}
 	return save()
 }
@@ -195,20 +226,26 @@ func setup(data, claude string) error {
 			b, err := term.ReadPassword(int(os.Stdin.Fd()))
 			return strings.TrimSpace(string(b)), err
 		}}
-	if err := os.MkdirAll(data, 0o700); err != nil {
-		return err
+	// Claude Desktop writes its config too and could drop the new entry.
+	for exec.Command("/usr/bin/pgrep", "-x", "Claude").Run() == nil {
+		if _, err := w.ask("Claude Desktop is running. Quit it with Cmd-Q and press Enter", ""); err != nil {
+			return err
+		}
 	}
-	if err := w.run(&cfg, func() error { return writeJSON(path, cfg) }); err != nil {
-		return err
-	}
-	bin, err := installSelf(filepath.Join(data, "bin", "mailgate"))
+	bin := filepath.Join(data, "bin", "mailgate")
+	err = w.run(&cfg, func() error {
+		if err := writeJSON(path, cfg); err != nil {
+			return err
+		}
+		if err := installSelf(bin); err != nil {
+			return err
+		}
+		return connectClaude(claude, bin)
+	})
 	if err != nil {
 		return err
 	}
-	if err := connectClaude(claude, bin); err != nil {
-		return err
-	}
-	fmt.Println("Done. Quit Claude Desktop with Cmd-Q and open it again, then ask it: list my mailboxes.")
+	fmt.Printf("Done. Open Claude Desktop and ask it: list my mailboxes.\nTo change the accounts, run in Terminal:\n  %q setup\n", bin)
 	return nil
 }
 
@@ -237,7 +274,7 @@ func storePassword(acct, pass string) error {
 	cmd.Run()
 	// security -i reports success also for a command that failed.
 	if got, err := keychainPassword(acct); err != nil || got != pass {
-		return errors.New("the password could not be saved to the keychain")
+		return errors.New("The password could not be saved to the keychain. Use one without diacritics, such as an app password.")
 	}
 	return nil
 }
@@ -266,16 +303,16 @@ func replaceFile(path string, data []byte, mode os.FileMode) error {
 }
 
 // installSelf copies the running program to dst, so that the downloaded file can be deleted.
-func installSelf(dst string) (string, error) {
+func installSelf(dst string) error {
 	src, err := os.Executable()
 	if err != nil {
-		return "", err
+		return err
 	}
 	data, err := os.ReadFile(src)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return dst, replaceFile(dst, data, 0o755)
+	return replaceFile(dst, data, 0o755)
 }
 
 // connectClaude adds mailgate to Claude Desktop's config and keeps everything else in it.
@@ -291,8 +328,14 @@ func connectClaude(path, bin string) error {
 		if err := dec.Decode(&cfg); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
-		if err := replaceFile(path+".bak", old, 0o600); err != nil {
-			return err
+		// Keep the first backup, a later one would already have mailgate in it.
+		if _, err := os.Stat(path + ".bak"); errors.Is(err, os.ErrNotExist) {
+			if err := replaceFile(path+".bak", old, 0o600); err != nil {
+				return err
+			}
+		}
+		if cfg == nil { // the file says null
+			cfg = map[string]any{}
 		}
 	}
 	servers, ok := cfg["mcpServers"].(map[string]any)

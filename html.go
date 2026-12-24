@@ -21,7 +21,8 @@ var (
 	paragraphs = []atom.Atom{atom.P, atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6, atom.Ul, atom.Ol, atom.Blockquote, atom.Pre}
 	blocks     = []atom.Atom{atom.Div, atom.Li, atom.Tr, atom.Table, atom.Section, atom.Article, atom.Header, atom.Footer, atom.Main,
 		atom.Aside, atom.Nav, atom.Dl, atom.Dt, atom.Dd, atom.Hr, atom.Form, atom.Fieldset, atom.Figure, atom.Address, atom.Center}
-	unseen = []atom.Atom{atom.Script, atom.Style, atom.Head, atom.Title, atom.Noscript, atom.Template, atom.Iframe, atom.Object, atom.Svg}
+	unseen = []atom.Atom{atom.Script, atom.Style, atom.Head, atom.Title, atom.Noscript, atom.Template, atom.Iframe, atom.Object, atom.Svg,
+		atom.Video, atom.Audio, atom.Canvas, atom.Dialog, atom.Datalist, atom.Noframes}
 )
 
 // htmlReader renders HTML as the text its reader sees.
@@ -33,17 +34,20 @@ type htmlReader struct {
 	pre        int
 	links      bool // write link destinations after the link text
 	budget     int
-	last       string   // the last destination written
-	mismatched []string // links whose text names another host than they open
+	last       string          // the last destination written
+	mismatched []string        // links whose text names another host than they open
+	hiding     map[string]bool // class and id selectors a style sheet hides
 }
 
 // htmlToText returns the text of HTML, with links also the destination of each: text <https://...>.
 func htmlToText(s string, links bool) (text string, mismatched []string) {
 	doc, err := html.Parse(strings.NewReader(s))
-	if err != nil {
-		return "", nil
+	if err != nil { // nested too deep
+		s = reBreaks.ReplaceAllString(reScript.ReplaceAllString(s, " "), "\n")
+		return strings.TrimSpace(html.UnescapeString(reTag.ReplaceAllString(s, " "))), nil
 	}
-	r := &htmlReader{links: links, budget: maxLinks}
+	r := &htmlReader{links: links, budget: maxLinks, hiding: map[string]bool{}}
+	r.styleSheets(doc)
 	r.walk(doc, false)
 	return strings.TrimSpace(r.b.String()), r.mismatched
 }
@@ -69,7 +73,7 @@ func (r *htmlReader) write(s string) {
 
 func (r *htmlReader) text(s string) {
 	if r.pre > 0 {
-		if strings.TrimSpace(s) != "" {
+		if s != "" {
 			r.write(s)
 		}
 		return
@@ -104,11 +108,15 @@ func (r *htmlReader) walk(n *html.Node, tiny bool) {
 		if slices.Contains(unseen, n.DataAtom) {
 			return
 		}
-		hidden, size := hiddenStyle(n)
-		if hidden {
+		st := r.styleOf(n)
+		if st.hidden {
 			return
 		}
-		tiny = size == "zero" || (tiny && size == "")
+		tiny = st.size == "zero" || (tiny && st.size == "" && n.DataAtom != atom.Table)
+		if st.pre || n.DataAtom == atom.Pre {
+			r.pre++
+			defer func() { r.pre-- }()
+		}
 	}
 	gap := 0
 	if slices.Contains(paragraphs, n.DataAtom) {
@@ -132,9 +140,6 @@ func (r *htmlReader) walk(n *html.Node, tiny bool) {
 	case atom.Li:
 		r.write("- ")
 		r.bullet = true
-	case atom.Pre:
-		r.pre++
-		defer func() { r.pre-- }()
 	}
 	start := r.b.Len()
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
@@ -152,10 +157,16 @@ func (r *htmlReader) walk(n *html.Node, tiny bool) {
 func (r *htmlReader) link(text, href string) {
 	u := parseLink(href)
 	if u == nil {
+		// A browser may still open it, so show it instead of only its text.
+		if h := strings.ToLower(strings.TrimSpace(href)); strings.HasPrefix(h, "http") {
+			r.space = true
+			r.write("<" + strings.NewReplacer("<", "", ">", "").Replace(cut(oneLine(href), 200)) + ">")
+			r.mismatch("a link has a malformed address")
+		}
 		return
 	}
-	if host := otherHost(text, u); host != "" && len(r.mismatched) < 5 {
-		r.mismatched = append(r.mismatched, fmt.Sprintf("a link reads %s but opens %s", host, hostName(u)))
+	if host := otherHost(text, u); host != "" {
+		r.mismatch(fmt.Sprintf("a link reads %s but opens %s", cut(host, 60), hostName(u)))
 	}
 	dest := showLink(u)
 	if dest == r.last || sameLink(text, dest) {
@@ -163,10 +174,10 @@ func (r *htmlReader) link(text, href string) {
 	}
 	r.last = dest
 	if len(dest) > maxLink || len(dest) > r.budget {
-		dest = cut(u.Scheme+"://"+u.Host, maxLink) + "/..."
 		if u.Host == "" {
 			return
 		}
+		dest = cut(u.Scheme+"://"+u.Host, maxLink) + "/..."
 	} else {
 		r.budget -= len(dest)
 	}
@@ -174,6 +185,12 @@ func (r *htmlReader) link(text, href string) {
 		r.space = true
 	}
 	r.write("<" + dest + ">")
+}
+
+func (r *htmlReader) mismatch(s string) {
+	if len(r.mismatched) < 5 && !slices.Contains(r.mismatched, s) {
+		r.mismatched = append(r.mismatched, s)
+	}
 }
 
 // hostName is the host for a warning, which is outside the fence, so nothing but a name may pass.
@@ -203,6 +220,14 @@ func parseLink(href string) *url.URL {
 		}
 		return r
 	}, strings.TrimSpace(href))
+	if m := reWeb.FindStringSubmatch(href); m != nil {
+		// Browsers take any slashes after http: and read a backslash as a slash.
+		rest, query, found := strings.Cut(href[len(m[0]):], "?")
+		href = m[1] + "://" + strings.ReplaceAll(rest, `\`, "/")
+		if found {
+			href += "?" + query
+		}
+	}
 	u, err := url.Parse(href)
 	if err != nil {
 		return nil
@@ -212,7 +237,7 @@ func parseLink(href string) *url.URL {
 		if u.Hostname() == "" {
 			return nil
 		}
-	case "mailto":
+	case "mailto", "tel":
 	default:
 		return nil
 	}
@@ -226,7 +251,7 @@ func showLink(u *url.URL) string {
 func sameLink(text, dest string) bool {
 	norm := func(s string) string {
 		s = strings.TrimSuffix(strings.ToLower(s), "/")
-		for _, p := range []string{"mailto:", "https://", "http://"} {
+		for _, p := range []string{"mailto:", "tel:", "https://", "http://"} {
 			s = strings.TrimPrefix(s, p)
 		}
 		return s
@@ -235,31 +260,33 @@ func sameLink(text, dest string) bool {
 }
 
 var (
-	reHost      = regexp.MustCompile(`^(?:https?://)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/:?#\s]|$)`)
-	fileEndings = strings.Fields("pdf doc docx xls xlsx ppt pptx odt ods zip rar jpg jpeg png gif txt csv xml htm html ics eml")
+	reWeb       = regexp.MustCompile(`(?i)^(https?):[/\\]*`)
+	reHost      = regexp.MustCompile(`^(https?://|www\.)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/:?#\s]|$)`)
+	fileEndings = strings.Fields("pdf doc docx xls xlsx ppt pptx odt ods zip rar jpg jpeg png gif txt csv xml htm html ics eml " +
+		"go js ts jsx tsx md sh py rs rb java cpp cs php json yaml yml toml css sql log")
 )
 
 // otherHost returns the host the link text names when the link opens a different one.
 func otherHost(text string, u *url.URL) string {
-	if u.Scheme == "mailto" {
+	if u.Host == "" {
 		return ""
 	}
-	m := reHost.FindStringSubmatch(strings.ToLower(text))
-	if m == nil || slices.Contains(fileEndings, m[1][strings.LastIndexByte(m[1], '.')+1:]) {
+	m := reHost.FindStringSubmatch(strings.ToLower(oneLine(text)))
+	if m == nil || (m[1] == "" && slices.Contains(fileEndings, m[2][strings.LastIndexByte(m[2], '.')+1:])) {
 		return ""
 	}
-	said, real := strings.TrimPrefix(m[1], "www."), strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+	said, real := strings.TrimPrefix(m[2], "www."), strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 	if said == real || strings.HasSuffix(real, "."+said) || strings.HasSuffix(said, "."+real) {
 		return ""
 	}
-	return m[1]
+	return m[2]
 }
 
 type cssDecl struct{ prop, value string }
 
 func declarations(style string) []cssDecl {
 	var out []cssDecl
-	for _, d := range strings.Split(style, ";") {
+	for _, d := range strings.Split(reComment.ReplaceAllString(style, ""), ";") {
 		if k, v, ok := strings.Cut(d, ":"); ok {
 			out = append(out, cssDecl{strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)})
 		}
@@ -268,119 +295,237 @@ func declarations(style string) []cssDecl {
 }
 
 var (
-	reZero     = regexp.MustCompile(`^[0.]*0[0.]*(px|pt|em|rem|%)?$`)
-	reRelative = regexp.MustCompile(`(em|%)$`)
+	reBreaks    = regexp.MustCompile(`(?i)<br\s*/?>|</(p|div|li|tr|h[1-6])>`)
+	reComment   = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	reImportant = regexp.MustCompile(`\s*!\s*important$`)
+	reZero      = regexp.MustCompile(`^(0*\.?0+(px|pt|em|rem|%)?|1px)$`)
+	reFontSize  = regexp.MustCompile(`(?:^|\s)(0|[0-9.]+(?:px|pt|em|rem|%))(?:[/\s]|$)`)
+	reRelative  = regexp.MustCompile(`([^r]em|%)$`)
+	reSelector  = regexp.MustCompile(`^[a-z0-9]*[.#][a-z0-9_-]+$`)
 )
 
-// hiddenStyle says whether an element is hidden by its attributes, and whether it sets the font
-// size to "zero", to something "visible", or not at all.
-func hiddenStyle(n *html.Node) (hidden bool, size string) {
-	for _, a := range n.Attr {
-		if a.Key == "hidden" {
-			return true, ""
+// look is what a style says about an element: whether it is hidden or explicitly shown, whether it
+// sets the font size to "zero", to something "visible", or not at all, and if line breaks count.
+type look struct {
+	hidden, shown, pre bool
+	size               string
+}
+
+func lookOf(style string) (l look) {
+	none, noHeight, clipped := false, false, false
+	fontSize := func(v string) {
+		if reZero.MatchString(v) {
+			l.size = "zero"
+		} else if !reRelative.MatchString(v) {
+			l.size = "visible"
 		}
 	}
-	none, noHeight, clipped := false, false, false
-	for _, d := range declarations(attr(n, "style")) {
-		v := strings.TrimSpace(strings.TrimSuffix(strings.ToLower(d.value), "!important"))
+	for _, d := range declarations(style) {
+		v := reImportant.ReplaceAllString(strings.ToLower(d.value), "")
 		switch d.prop {
 		case "display":
-			none = v == "none"
+			none, l.shown = v == "none", v != "none"
 		case "visibility":
-			hidden = hidden || v == "hidden"
+			l.hidden = l.hidden || v == "hidden" || v == "collapse"
 		case "opacity":
-			hidden = hidden || reZero.MatchString(v)
+			l.hidden = l.hidden || reZero.MatchString(v)
 		case "max-height", "height":
 			noHeight = noHeight || reZero.MatchString(v)
 		case "overflow":
 			clipped = v == "hidden"
+		case "white-space":
+			l.pre = strings.HasPrefix(v, "pre") && v != "pre-line"
 		case "font-size":
-			switch {
-			case reZero.MatchString(v):
-				size = "zero"
-			case !reRelative.MatchString(v) || strings.HasSuffix(v, "rem"):
-				size = "visible"
+			fontSize(v)
+		case "font":
+			if m := reFontSize.FindStringSubmatch(v); m != nil {
+				fontSize(m[1])
 			}
 		}
 	}
-	return hidden || none || (noHeight && clipped), size
+	l.hidden = l.hidden || none || (noHeight && clipped)
+	return l
+}
+
+// styleOf returns the look from the element's attributes and the style sheets.
+func (r *htmlReader) styleOf(n *html.Node) look {
+	l := lookOf(attr(n, "style"))
+	if n.DataAtom == atom.Font && attr(n, "size") != "" {
+		l.size = "visible"
+	}
+	for _, a := range n.Attr {
+		if a.Key == "hidden" {
+			l.hidden = true
+		}
+	}
+	if !l.shown && len(r.hiding) > 0 {
+		var names []string
+		for _, c := range strings.Fields(attr(n, "class")) {
+			names = append(names, "."+strings.ToLower(c))
+		}
+		if id := attr(n, "id"); id != "" {
+			names = append(names, "#"+strings.ToLower(id))
+		}
+		for _, name := range names {
+			l.hidden = l.hidden || r.hiding[name] || r.hiding[n.Data+name]
+		}
+	}
+	return l
+}
+
+// styleSheets notes the plain class and id selectors that hide elements. Rules inside @media are
+// left out, they are mostly for phones.
+func (r *htmlReader) styleSheets(n *html.Node) {
+	if n.DataAtom == atom.Style {
+		css := strings.ToLower(reComment.ReplaceAllString(nodeText(n), ""))
+		depth, start, selector := 0, 0, ""
+		for i := 0; i < len(css); i++ {
+			switch css[i] {
+			case '{':
+				if depth++; depth == 1 {
+					selector, start = css[start:i], i+1
+				}
+			case '}':
+				if depth--; depth > 0 {
+					continue
+				}
+				if depth == 0 && !strings.Contains(selector, "@") {
+					l := lookOf(css[start:i])
+					for _, sel := range strings.Split(selector, ",") {
+						if sel = strings.TrimSpace(sel); reSelector.MatchString(sel) && (l.hidden || l.shown) {
+							r.hiding[sel] = l.hidden
+						}
+					}
+				}
+				depth, start = 0, i+1
+			}
+		}
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		r.styleSheets(c)
+	}
 }
 
 var (
 	draftTags = []atom.Atom{atom.P, atom.Div, atom.Span, atom.Br, atom.B, atom.Strong, atom.I, atom.Em, atom.U, atom.S, atom.Strike,
 		atom.Del, atom.Sub, atom.Sup, atom.Small, atom.Font, atom.Ul, atom.Ol, atom.Li, atom.A, atom.H1, atom.H2, atom.H3, atom.H4,
-		atom.H5, atom.H6, atom.Blockquote, atom.Pre, atom.Code, atom.Hr, atom.Table, atom.Thead, atom.Tbody, atom.Tfoot, atom.Tr, atom.Td, atom.Th}
-	draftAttrs = []string{"align", "valign", "width", "height", "colspan", "rowspan", "cellpadding", "cellspacing", "border", "start", "type", "color", "face", "size"}
+		atom.H5, atom.H6, atom.Blockquote, atom.Pre, atom.Code, atom.Hr, atom.Mark, atom.Table, atom.Caption, atom.Colgroup, atom.Col, atom.Thead, atom.Tbody, atom.Tfoot, atom.Tr, atom.Td, atom.Th}
+	draftAttrs = []string{"align", "valign", "width", "height", "colspan", "rowspan", "cellpadding", "cellspacing", "border", "start", "type", "face"}
+	// Properties that cannot hide text: the user must see everything a draft sends.
+	draftStyles = regexp.MustCompile(`^(font-(weight|style|family)|text-(align|decoration)|vertical-align|list-style-type|white-space|(margin|padding|border)(-[a-z]+)*)$`)
+	quoteAttrs  = []string{"color", "bgcolor", "size", "dir"}
+	quoteStyles = regexp.MustCompile(`^(color|background-color|font-size|line-height|width)$`)
 )
 
 // cleanDraft checks the HTML an agent wrote for a draft and returns it with only known tags and
 // attributes. Remote content is refused: Mail would load it when the user opens the draft, and a
 // URL can carry data out without anything being sent.
 func cleanDraft(s string) (string, error) {
+	if !reTag.MatchString(s) { // plain text
+		s = strings.ReplaceAll(strings.TrimSpace(s), "\n", "<br>")
+	}
+	return cleanHTML(s, true)
+}
+
+// cleanQuote returns the original's HTML for the quote in a reply without scripts, images, hidden
+// parts and remote styles. Parsing also closes its tags, so it cannot break out of the quote.
+func cleanQuote(s string) (string, error) { return cleanHTML(s, false) }
+
+func cleanHTML(s string, strict bool) (string, error) {
 	nodes, err := html.ParseFragment(strings.NewReader(s), &html.Node{Type: html.ElementNode, Data: "body", DataAtom: atom.Body})
 	if err != nil {
 		return "", err
 	}
-	var b strings.Builder
+	root := &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
 	for _, n := range nodes {
-		if n.Type == html.CommentNode {
-			continue
-		}
-		if err := cleanNode(n); err != nil {
-			return "", err
-		}
-		if err := html.Render(&b, n); err != nil {
+		root.AppendChild(n)
+	}
+	if err := cleanChildren(root, strict); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for c := root.FirstChild; c != nil; c = c.NextSibling {
+		if err := html.Render(&b, c); err != nil {
 			return "", err
 		}
 	}
 	return b.String(), nil
 }
 
-func cleanNode(n *html.Node) error {
-	if n.Type == html.ElementNode {
-		if n.Namespace != "" || !slices.Contains(draftTags, n.DataAtom) {
-			return fmt.Errorf("<%s> is not allowed in a draft, use text, lists, tables and links", cut(n.Data, 40))
-		}
-		var keep []html.Attribute
-		for _, a := range n.Attr {
-			switch {
-			case a.Key == "href" && n.DataAtom == atom.A:
-				u := parseLink(a.Val)
-				if u == nil {
-					return fmt.Errorf("link %q is not allowed, use a full http, https or mailto address", cut(a.Val, 100))
-				}
-				if host := otherHost(strings.TrimSpace(nodeText(n)), u); host != "" {
-					return fmt.Errorf("a link reads %s but opens %s, make them match", host, u.Hostname())
-				}
-				a.Val = showLink(u)
-				keep = append(keep, a)
-			case a.Key == "style":
-				var ds []string
-				for _, d := range declarations(a.Val) {
-					// Without these characters a value cannot name a URL, also not in an escape.
-					if !strings.ContainsAny(d.prop+d.value, `(\@/<>`) {
-						ds = append(ds, d.prop+": "+d.value)
-					}
-				}
-				if len(ds) > 0 {
-					a.Val = strings.Join(ds, "; ")
-					keep = append(keep, a)
-				}
-			case slices.Contains(draftAttrs, a.Key):
-				keep = append(keep, a)
-			}
-		}
-		n.Attr = keep
-	}
+func cleanChildren(n *html.Node, strict bool) error {
 	for c := n.FirstChild; c != nil; {
 		next := c.NextSibling
-		if c.Type == html.CommentNode {
+		switch {
+		case c.Type == html.TextNode:
+		case c.Type != html.ElementNode:
 			n.RemoveChild(c)
-		} else if err := cleanNode(c); err != nil {
-			return err
+		case c.Namespace != "" || !slices.Contains(draftTags, c.DataAtom):
+			if strict {
+				return fmt.Errorf("<%s> is not allowed in a draft, use text, lists, tables and links", cut(c.Data, 40))
+			}
+			if c.Namespace == "" && c.DataAtom != atom.Img && !slices.Contains(unseen, c.DataAtom) {
+				// Keep what is inside an unknown element.
+				first := c.FirstChild
+				for g := c.FirstChild; g != nil; g = c.FirstChild {
+					c.RemoveChild(g)
+					n.InsertBefore(g, next)
+				}
+				if first != nil {
+					next = first
+				}
+			}
+			n.RemoveChild(c)
+		case !strict && lookOf(attr(c, "style")).hidden:
+			n.RemoveChild(c)
+		default:
+			if err := cleanAttrs(c, strict); err != nil {
+				return err
+			}
+			if err := cleanChildren(c, strict); err != nil {
+				return err
+			}
 		}
 		c = next
 	}
+	return nil
+}
+
+func cleanAttrs(n *html.Node, strict bool) error {
+	var keep []html.Attribute
+	for _, a := range n.Attr {
+		switch {
+		case a.Key == "href" && n.DataAtom == atom.A:
+			u := parseLink(a.Val)
+			if u == nil {
+				if strict {
+					return fmt.Errorf("link %q is not allowed, use a full http, https, mailto or tel address", cut(a.Val, 100))
+				}
+				continue
+			}
+			if host := otherHost(strings.TrimSpace(nodeText(n)), u); strict && host != "" {
+				return fmt.Errorf("a link reads %s but opens %s, make them match", cut(host, 60), hostName(u))
+			}
+			a.Val = showLink(u)
+			keep = append(keep, a)
+		case a.Key == "style":
+			var ds []string
+			for _, d := range declarations(a.Val) {
+				allowed := draftStyles.MatchString(d.prop) || (!strict && quoteStyles.MatchString(d.prop))
+				// Without these characters a value cannot name a URL, also not in an escape; a
+				// negative margin moves text out of sight.
+				if allowed && !strings.ContainsAny(d.value, `(\@/<>`) && !strings.Contains(" "+d.value, " -") {
+					ds = append(ds, d.prop+": "+d.value)
+				}
+			}
+			if len(ds) > 0 {
+				a.Val = strings.Join(ds, "; ")
+				keep = append(keep, a)
+			}
+		case slices.Contains(draftAttrs, a.Key), !strict && slices.Contains(quoteAttrs, a.Key):
+			keep = append(keep, a)
+		}
+	}
+	n.Attr = keep
 	return nil
 }
 
