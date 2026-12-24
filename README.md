@@ -81,8 +81,6 @@ likely to work, but **it cannot prevent it**. The hard limit is that mailgate ha
 
 This is a small project of one person, who uses it with Apple Mail and Claude Code.
 
-- **Not yet tested:** reading live Gmail, iCloud and Seznam accounts over IMAP, and Claude Desktop itself. So far IMAP is
-  tested against test servers. If it works or fails for you, [please say so](https://github.com/tomasbedrich/mailgate/issues).
 - **Outlook, Hotmail and Microsoft 365** do not work over IMAP, because Microsoft allows only OAuth. Use Apple Mail for them.
 - **Scanned PDFs and spreadsheets** other than CSV cannot be read in Claude Desktop.
 - **No phone.** Claude on the phone reaches only servers on the internet, and mailgate runs only on the Mac.

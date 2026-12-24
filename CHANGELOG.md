@@ -21,8 +21,6 @@ First public release.
 ### Known limits
 
 - The program is not notarized by Apple. The guide shows how to install it.
-- Tested with unit tests and a Dovecot server. Not yet tested with live Gmail, iCloud and Seznam accounts over IMAP, or in
-  Claude Desktop itself.
 - Outlook, Hotmail and Microsoft 365 do not work over IMAP, because Microsoft allows only OAuth there.
 
 [Unreleased]: https://github.com/tomasbedrich/mailgate/compare/v0.1.0...HEAD
