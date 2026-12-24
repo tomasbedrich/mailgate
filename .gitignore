@@ -1,1 +1,3 @@
 bin/
+/mailgate
+/mailgate-*
